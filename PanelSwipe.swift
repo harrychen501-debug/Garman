@@ -32,6 +32,23 @@ struct PanelSwipe: NSViewRepresentable {
           window.isVisible, !self.isHiddenOrHasHiddenAncestor
         else { return event }
         if event.type == .keyDown {
+          if let editor = window.firstResponder as? NSTextView {
+            // An accessory app has no Edit menu. Leave text navigation and
+            // input method composition to AppKit, forwarding only standard edits.
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if flags == .command {
+              switch event.charactersIgnoringModifiers?.lowercased() {
+              case "a": editor.selectAll(nil)
+              case "c": editor.copy(nil)
+              case "v": editor.paste(nil)
+              case "x": editor.cut(nil)
+              case "z": editor.undoManager?.undo()
+              default: return event
+              }
+              return nil
+            }
+            return event
+          }
           guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
             event.keyCode == 123 || event.keyCode == 124
           else { return event }

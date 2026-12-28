@@ -10,7 +10,7 @@ enum RecoveryContext {
     var charges = [DayReview.Reading]()
     // Compare only samples coincident with sleep phases. The first and
     // last quarter-hour medians suppress single-sample edge artifacts.
-    var charge: Double? {
+    var chargeEndpoints: (start: Double, end: Double)? {
       guard charges.count >= 30, let begin = charges.map(\.date).min(),
         let end = charges.map(\.date).max(), end.timeIntervalSince(begin) >= 3600
       else { return nil }
@@ -23,8 +23,9 @@ enum RecoveryContext {
       let sorted = charges.map(\.date).sorted()
       guard !zip(sorted, sorted.dropFirst()).contains(where: { $1.timeIntervalSince($0) > 1800 })
       else { return nil }
-      return result - base
+      return (base, result)
     }
+    var charge: Double? { chargeEndpoints.map { $0.end - $0.start } }
   }
   static func night(endingOn day: DayReview, previous: DayReview) -> Night {
     var result = Night()
@@ -125,9 +126,9 @@ enum RecoveryContext {
     let yesterday = book.yesterday
     if let change = lastNight.charge {
       var detail =
-        "睡眠分期内身体电量首尾15分钟中位数之差 " + DayReview.number(change, decimals: 1, signed: true) + " pts。"
+        "睡眠分期内身体电量首尾15分钟中位数之差 " + DayReview.number(change, decimals: 1, signed: true) + "%。"
       if charge.fourWeeks.count >= 7, let typical = median(charge.fourWeeks, 0.5) {
-        detail += "近28夜同口径中位数 " + DayReview.number(typical, decimals: 1, signed: true) + " pts。"
+        detail += "近28夜同口径中位数 " + DayReview.number(typical, decimals: 1, signed: true) + "%。"
       }
       output.append(detail + "不代表整晚完整充电量。")
     }
@@ -135,7 +136,7 @@ enum RecoveryContext {
       for pair in napComparisons(day) {
         let time = day.window.display(pair.at, format: "HH:mm")
         output.append(
-          "\(name)\(time) 小睡前后各10分钟身体电量中位数 \(PersonalAnalysis.n(pair.before)) → \(PersonalAnalysis.n(pair.after)) pts。只说明时间顺序，不能确定原因。"
+          "\(name)\(time) 小睡前后各10分钟身体电量中位数 \(PersonalAnalysis.n(pair.before))% → \(PersonalAnalysis.n(pair.after))%。只说明时间顺序，不能确定原因。"
         )
       }
     }

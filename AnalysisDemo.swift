@@ -209,28 +209,152 @@ extension InstrumentDemo {
     let (archive, live) = simulatedRecords(connected: connected)
     return PersonalAnalysis.make(archive, live: live, instructions: instructions)
   }
+  func reply(to question: String, connected: Bool) -> String {
+    let topic = question.uppercased()
+    if topic.contains("HRV") || topic.contains("变异") {
+      return self == .change
+        ? "你昨晚的 HRV 是 35 ms，比前一晚低 13 ms。近 7 天的中位数为 48 ms。"
+        : "你昨晚的 HRV 是 47 ms，比前一晚低 1 ms，接近你近 7 天的中位数 48 ms。"
+    }
+    if topic.contains("睡") {
+      return self == .change ? "你昨晚的睡眠总分是 61 分，夜间 HRV 为 35 ms。" : "你昨晚的睡眠总分是 80 分，夜间 HRV 为 47 ms。"
+    }
+    if !connected || self == .missing { return answer(connected: connected) }
+    if topic.contains("步") || topic.contains("活动") || topic.contains("运动") {
+      return self == .moving ? answer(connected: true) : "截至 09:45，你今天累计走了 \(values[6]) 步。"
+    }
+    if topic.contains("氧") { return "你在 09:45 的血氧读数为 \(values[3])%。" }
+    if topic.contains("呼吸") { return "你在 09:45 的呼吸频率为 \(values[1]) brpm。" }
+    if topic.contains("电量") { return "你在 09:45 的身体电量为 \(values[4])%。" }
+    if topic.contains("压力") {
+      return values[5].isEmpty ? "当前没有压力读数。" : "你在 09:45 的压力指数为 \(values[5])%。"
+    }
+    if topic.contains("心率") || topic.contains("心跳") {
+      if topic.contains("静息") { return self == .change ? "今天的静息心率为 63 bpm。" : "今天的静息心率为 55 bpm。" }
+      return "你在 09:45 的心率为 \(values[0]) bpm。"
+    }
+    return "演示数据支持询问心率、睡眠、HRV、步数、压力、血氧、呼吸和身体电量。"
+  }
+
   func answer(connected: Bool) -> String {
-    if !connected { return "手环已断开。重新连接后，再看你当前的心率和呼吸。" }
+    if !connected { return "手环已断开，当前没有实时读数。" }
     switch self {
     case .resting:
-      return """
-        你今早的心率和呼吸跟平时差不多。昨晚 HRV 略低，但这几晚没有持续下降。
-        你可以照常安排。明早再看一次，如果 HRV 继续下降、醒来还觉得累，就把费力的事往后放。
-        """
+      return "你今早的心率和呼吸接近平时。昨晚的 HRV 为 47 ms，和前一晚相差 1 ms。"
     case .moving:
-      return """
-        你的心率从 71 升到 110 bpm，呼吸也加快了。这段时间你步数增加了 698 steps，变化很可能和走动有关。
-        停下后休息 5 min，看心率和呼吸是否一起回落。
-        """
+      return "你在 09:32 到 09:45 之间多走了 698 步，心率和呼吸也在这段时间一起上升。"
     case .change:
-      return """
-        你昨晚的 HRV 降到 35 ms，静息心率也比平时高了 9 bpm。两项一起变化，你可能还没休息好。
-        你这周的 HRV 仍然平稳。今天把需要专注的事分段做，明早再看静息心率有没有回落。
-        """
+      return "你昨晚的 HRV 从前一晚的 48 ms 降到 35 ms。今天的静息心率为 63 bpm，比你近 28 天的中位数高 9 bpm。"
     case .missing:
-      return """
-        你最近一次心率记录在 09:40，之后缺测。检查手环是否贴合，等读数恢复后再看。
-        """
+      return "你最近一次心率记录在 09:40，之后没有新的读数。"
     }
+  }
+}
+
+// Standalone history showcase. Its synthetic observations never enter a real
+// archive or the sparse example used to exercise gaps and unknown readings.
+extension InstrumentDemo {
+  static func fullHistory() -> ReviewArchive {
+    var book = ReviewArchive(now: time, zone: zone)
+    let sample = DayReview.example
+    for (key, track) in sample.tracks {
+      for item in track.points.values {
+        book.add(key, at: item.date, value: item.value, recovered: item.recovered)
+      }
+    }
+    for (key, r) in sample.last { book.add(key, at: r.date, value: r.value, recovered: r.recovered) }
+    for r in sample.sleep.values { book.add("stage", at: r.date, value: r.value, recovered: true) }
+    for activity in sample.activities.values { book.add(activity) }
+    for nap in sample.naps { book.add(nap) }
+    var recentHeart = [Double](), recentHRV = [Double](), recentTemp = [Double]()
+    for age in (1...62).reversed() {
+      let n = Double(56-age)
+      let rest = 0.65 * sin(n*0.57) + 0.35 * cos(n*1.57)
+      let load = 0.62 * cos(n*0.89) + 0.38 * sin(n*1.16)
+      let heart = age == 1 ? 55.0 : (56 - 3*rest + load).rounded()
+      let hrv = age == 1 ? 48.0 : 49 + 7*rest - 2*load
+      let temp = age == 1 ? -0.35 : -0.08 + 0.28*load - 0.1*rest
+      recentHeart.append(heart)
+      recentHRV.append(hrv)
+      recentTemp.append(temp)
+      guard age <= 56 else { continue }
+      func avg(_ history: [Double]) -> Double { history.suffix(7).reduce(0,+)/7 }
+      let day = book.day(age).window.start
+      func tick(_ m: Int) -> Date { day.addingTimeInterval(Double(m*60)) }
+      func record(_ key: String, _ m: Int, _ value: Double, _ file: Bool = true) {
+        book.add(key, at: tick(m), value: value, recovered: file)
+      }
+      let vo2 = age == 1 ? 40.4 : 39.1 + 0.026*n + 0.32*rest
+      if let estimate = FitnessSample(at: tick(1070), vo2: (vo2*10).rounded()/10,
+        source: .init(sport: 11, category: 0, calibrated: 1, heart: 0, speed: 1)) {
+        book.add(estimate)
+      }
+      let active = age == 1 ? 97.0 : (85 + 28*load).rounded()
+      let readiness = age == 1 ? 79.0 : (74 + 15*rest - 5*load).rounded()
+      for m in stride(from: 0, through: 1430, by: age == 1 ? 10 : 65) {
+        let progress = min(1, max(0, Double(m-390)/1010))
+        let walk1 = min(1, max(0, Double(m-728)/19))
+        let walk2 = min(1, max(0, Double(m-1032)/38))
+        record("activeTime", m, (active*(0.46*progress+0.18*walk1+0.36*walk2)).rounded(), false)
+        record("trainingReadiness", m, readiness+round(4*sin(Double(m)/250)), false)
+      }
+      record("restingHR", 530, avg(recentHeart).rounded())
+      record("weeklyHRV", 530, avg(recentHRV))
+      record("skinWeekDelta", 530, avg(recentTemp))
+      if age == 1 {
+        record("bodyBattery", 540, 80, false)
+        record("bodyBattery", 1080, 68, false)
+        continue
+      }
+      let awakenings = (2.5 - 2*rest + 0.5*load).rounded()
+      let countRating = (93-5*awakenings).rounded()
+      let timeRating = (87+7*rest-5*load).rounded()
+      let nightData: [(String,Double)] = [
+        ("sleepScore",round(82+9*rest)), ("sleepQuality",round(83+8*rest-3*load)),
+        ("sleepRecovery",round(79+12*rest-3*load)), ("sleepNeed",round(478+19*load-9*rest)),
+        ("nightHRV",hrv),("dayRestingHR",heart),("skinDelta",temp),
+        ("highHRV",hrv+16+4*load),("balancedHRVLow",43+round(2*sin(n/7))),
+        ("balancedHRVHigh",57+round(2*cos(n/8))),("hrvStatus",age%13==0 ? 3:4),
+        ("disruptionSeverity",min(3,round(awakenings/2))),("awakenings",awakenings),
+        ("sleepStress",18-7*rest+3*load),("sleepDurationScore",round(79+11*rest+2*load)),
+        ("deepSleepScore",round(82+9*rest-6*load)),("lightSleepScore",round(81+8*load)),
+        ("remSleepScore",round(83+5*rest+6*load)),("combinedAwakeScore",round((countRating+timeRating)/2)),
+        ("awakeTimeScore",timeRating),("awakeningsCountScore",countRating),
+        ("sleepRestlessnessScore",round(78+10*rest-4*load)),("interruptionsScore",round(80+10*rest))
+      ]
+      for (key,value) in nightData { record(key, 500, value) }
+      let end = 423 + Int(rest*38)
+      let low = 32-6*load
+      let high = 82+9*rest
+      for m in stride(from: 0, to: end, by: 3) {
+        let cycle = m%92
+        record("stage",m,cycle < 21 ? 3 : cycle > 70 ? 4 : 2)
+        record("heartRate",m,heart+2+round(2*sin(Double(m)/11)))
+        record("respiration",m,13.0-0.35*rest+0.25*cos(Double(m)/19))
+        record("bodyBattery",m,round(low+(high-low)*Double(m)/Double(end)))
+      }
+      for m in stride(from: 480, through: 1420, by: 6) {
+        let t = Double(m-480)/940
+        let rate = (75+4*load+5*sin(18*t+n)).rounded()
+        record("heartRate",m,rate,false)
+        record("hrv",m,round(60000/rate),false)
+        record("respiration",m,15.3+load+0.4*sin(17*t),false)
+        record("spo2",m,round(97.6+rest+0.6*cos(15*t)),false)
+        record("stress",m,round(30-8*rest+6*load+6*cos(13*t)),false)
+        record("bodyBattery",m,round(high-4-t*(47+12*load)),false)
+      }
+      record("steps",1437,round(9700+2500*load+1100*rest),false)
+      record("calories",1437,round(1950+260*load),false)
+      record("vigorousMinutes",1410,round(15+8*load))
+      let minutes=38+Int((6*load).rounded())
+      let finish=1032+minutes
+      book.add(.init(start:tick(1032),end:tick(finish),sport:11,timerSeconds:minutes*60,metres:Double(minutes)*72))
+      for m in -5..<10 {
+        let bpm = m < 0 ? 108+round(5*load) : 80-round(3*rest)+max(0,Double(5-m)*5)
+        record("heartRate",finish+m,bpm,false)
+      }
+      book.add(BandNap(start:tick(793),end:tick(815+Int(8*load)),updated:tick(825),deleted:false,source:0))
+    }
+    return book
   }
 }

@@ -22,7 +22,7 @@ enum GarminPulseMain {
             let evidence=demo.evidence(connected:true,instructions:prompt)
             let board=YesterdayBoard.demo
             let grid=board.panel
-            guard grid.pixels.count==352*YesterdayBoard.baseHeight,grid.pixels.contains(7),
+            guard grid.pixels.count==352*YesterdayBoard.height(extra: Instrument.optionalMetrics),grid.pixels.contains(7),
                   ScanBody.render(0) != ScanBody.render(.pi/2),
                   evidence.hasEvidence,evidence.summary.contains("当前72"),!board.spots.isEmpty else {
                 fputs("Instrument self-test failed\n",stderr);exit(1)

@@ -110,30 +110,27 @@ extension DayReview {
     func v(_ id: String) -> Double? { last[id]?.value }
     func n(_ value: Double) -> String { PersonalAnalysis.n(value) }
     var hrv = [String]()
-    if let value = v("weeklyHRV") { hrv.append("设备7日均值 \(n(value)) ms") }
+    if let value = v("weeklyHRV") { hrv.append("夜间 RMSSD 的7日均值 \(n(value)) ms") }
     if let low = v("balancedHRVLow"), let high = v("balancedHRVHigh"), low <= high,
       last["balancedHRVLow"]?.date == last["balancedHRVHigh"]?.date
     {
-      hrv.append("设备平衡范围 \(n(low))–\(n(high)) ms")
+      hrv.append("个人三周基线的平衡范围 \(n(low))–\(n(high)) ms")
     }
     if let status = Self.hrvStatus(v("hrvStatus")) { hrv.append("设备状态「\(status)」") }
-    if let high = v("highHRV") { hrv.append("夜间最高5分钟 \(n(high)) ms") }
+    if let high = v("highHRV") { hrv.append("夜间 5 分钟 RMSSD 最高值 \(n(high)) ms") }
     if !hrv.isEmpty {
-      output.append("手环 HRV  " + hrv.joined(separator: "，") + "。状态针对手环趋势，不用一晚值判定。")
+      output.append("手环 HRV  " + hrv.joined(separator: "，") + "。状态由手环提供，反映近期变化。")
     }
     if let r = v("dayRestingHR") {
       output.append("手环给出的当日静息心率 \(n(r)) 次/分。")
-    } else if let r = v("restingHR") {
-      output.append("手环静息心率字段 \(n(r)) 次/分（不一定是当日结果）。")
+    }
+    if let r = v("restingHR") {
+      output.append("手环给出的 7 天静息 \(n(r)) 次/分，为最近七天的滚动平均值。")
     }
     if let d = v("disruptionSeverity"), let severity = Self.disruption(d) {
       output.append("手环整夜睡眠中断等级「\(severity)」。不能据此推断病因。")
     }
-    if let s = v("skinWeekDelta") { output.append("设备给出的7日平均皮温偏差 \(PersonalAnalysis.n(s,2)) °C。") }
-    if let q = v("sleepQuality") { output.append("设备睡眠质量分 \(n(q))。") }
-    if let q = v("sleepRecovery") { output.append("设备睡眠恢复分 \(n(q))。") }
-    if let a = v("awakenings") { output.append("设备记录的醒来次数 \(n(a))。") }
-    if let s = v("sleepStress") { output.append("睡眠时设备平均压力 \(n(s))。") }
+    if let s = v("skinWeekDelta") { output.append("手环给出的7日夜间平均皮温偏差 \(PersonalAnalysis.n(s,2)) °C。") }
     if let text = napText { output.append(text + "。") }
     return output
   }

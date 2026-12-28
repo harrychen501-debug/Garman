@@ -32,16 +32,21 @@ struct Instrument: Sendable {
     "daily.vigorousIntensityMinutes", "floors", "activeTime", "trainingReadiness",
   ]
   static let labels = [
-    "心率", "呼吸频率", "心搏间期", "血氧饱和度", "身体电量", "压力指数", "累计步数", "消耗热量", "高强度活动", "楼层", "活动时间",
+    "心率", "呼吸频率", "心跳间隔", "血氧饱和度", "身体电量", "压力指数", "累计步数", "消耗热量", "高强度活动", "楼层", "活动时间",
     "训练准备度",
   ]
   static let units = [
-    "bpm", "brpm", "ms", "%", "pts", "pts", "steps", "kcal", "min", "floors", "min",
-    "pts",
+    "bpm", "brpm", "ms", "%", "%", "%", "steps", "kcal", "min", "floors", "min",
+    "%",
   ]
   // Slot 8 accepts only a dedicated vigorous counter, never the weighted
   // intensityMinutes service. Floors are collected for file
   // compatibility but not presented or included in an interpretation.
+  static let metricIcons = [
+      [198, 495, 511, 511, 254, 124, 56, 16], [16, 84, 214, 471, 471, 455, 455, 386],
+      [0, 68, 68, 170, 273, 0, 511], [16, 56, 56, 124, 254, 254, 190, 124, 56],
+      [12, 24, 48, 96, 254, 12, 24, 48, 96], [0, 56, 68, 130, 273, 273, 56, 0, 0],
+    ]
   static let visible = Array(0...8)
   static let optionalMetrics = Array(10..<ids.count)
   static let totals = [2, 6, 7, 8]
@@ -130,13 +135,20 @@ struct Instrument: Sendable {
       for i in 0..<9 where row & (256 >> i) != 0 { dot(x + i, y + j, ink) }
     }
   }
-  // A column represents a time bucket. Never interpolate across empty columns.
-  mutating func plot(_ series: [Int: Double], _ x: Int, _ y: Int, _ ink: Int) {
-    guard let lo = series.values.min(), let hi = series.values.max(), let last = series.keys.max()
+  // Display ranges only. Never clamp a stored measurement or the numeric readout.
+  // The third plot is RMSSD, not the single RR interval used in the lower row.
+  static let trendRanges: [ClosedRange<Int>] = [
+    40...180, 4...32, 0...140, 86...100, 0...100, 0...100,
+  ]
+  mutating func plot(_ series: [Int: Double], _ x: Int, _ y: Int, _ ink: Int, metric: Int) {
+    let range = Self.trendRanges[metric]
+    let low = Double(range.lowerBound), high = Double(range.upperBound)
+    let columns = 0..<TrendGrid.count
+    guard let last = series.compactMap({ columns.contains($0.key) && $0.value.isFinite ? $0.key : nil }).max()
     else { return }
-    for (k, v) in series where (0..<82).contains(k) {
-      let row = y + 7 - Int(((v - (hi + lo) / 2) * 14 / max(hi - lo, 1)).rounded())
-      dot(x + k, row, k == last && ink != 14 ? 9 : ink)
+    for (k, v) in series where columns.contains(k) && v.isFinite {
+      let position = (min(high, max(low, v)) - low) / (high - low)
+      dot(x + k, y + 14 - Int((position * 14).rounded()), k == last && ink != 14 ? 9 : ink)
     }
   }
   mutating func panel(
@@ -147,11 +159,7 @@ struct Instrument: Sendable {
   ) {
     header(connected: connected, demo: demo, battery: battery, charging: charging)
     dateRail(date, yesterday: false, mode: mode, update: update)
-    let icons = [
-      [198, 495, 511, 511, 254, 124, 56, 16], [16, 84, 214, 471, 471, 455, 455, 386],
-      [0, 68, 68, 170, 273, 0, 511], [16, 56, 56, 124, 254, 254, 190, 124, 56],
-      [12, 24, 48, 96, 254, 12, 24, 48, 96], [0, 56, 68, 130, 273, 273, 56, 0, 0],
-    ]
+    let icons = Self.metricIcons
     for i in 0..<6 {
       let edge = i < 3 ? 14 : 256
       let y = 76 + (i % 3) * 78
@@ -161,11 +169,14 @@ struct Instrument: Sendable {
       let first = (0..<9).first { mask & (256 >> $0) != 0 } ?? 0
       icon(icons[i], edge - first, y + 1, ink)
       leading(title, edge + 14, y, 9)
+      if i == 2 && connected && !demo && !variability.badge.isEmpty {
+        leading(variability.badge, edge + 37, y + 2, 10, 8)
+      }
       let value = i == 2 ? (connected ? variability.number : "--") : values[i]
       inlineReading(
         value, unit: Self.units[i], left: edge, baseline: y + 44, color: ink, maxScale: 3,
         available: i < 3 ? 85 : 82)
-      plot(i == 2 ? variability.plot : plots[i], edge, y + 52, connected ? ink : 14)
+      plot(i == 2 ? variability.plot : plots[i], edge, y + 52, connected ? ink : 14, metric: i)
     }
     for i in 0..<120 {
       let a = Double(i) * Double.pi / 60

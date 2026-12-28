@@ -64,6 +64,7 @@ private enum RuntimeStateWriter {
             "watchWeatherStatus": weather.status,
             "watchWeatherLastDelivered": weather.lastDelivered?.timeIntervalSince1970 ?? 0,
             "liveSampleCount": bluetooth.liveSampleCount,
+            "liveHRVStatus": liveHRVStatus(at: lastStatusWrite),
             "lastLiveSampleAt": bluetooth.lastLiveSampleAt?.timeIntervalSince1970 ?? 0,
             "registeredMetrics": bluetooth.registeredMetrics.map(\.rawValue).sorted(),
             "nearbyWatches": bluetooth.nearby.filter(\.offersGarmin).map { ["name": $0.name, "id": $0.id.uuidString, "rssi": $0.rssi] as [String: Any] },

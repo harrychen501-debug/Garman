@@ -271,7 +271,7 @@ struct GFDIRealtimeSettingsQuery {
         typealias P = GFDIConnectIQ.Proto
         guard let bytes = try P(data).blob(42) else { return nil }
         let service = try P(bytes)
-        let requests = try [UInt64(1), 3, 5].compactMap { field -> (UInt64, Data)? in
+        let requests = try [UInt64(1), 3, 5, 10].compactMap { field -> (UInt64, Data)? in
             try service.blob(field).map { (field, $0) }
         }
         // Startup itself uses request/response before the official client knows the mode.
@@ -285,11 +285,14 @@ struct GFDIRealtimeSettingsQuery {
         typealias P = GFDIConnectIQ.Proto
         guard let bytes = try P(data).blob(42) else { return false }
         let service = try P(bytes)
-        let responses = try [UInt64(2), 4, 6].compactMap { field -> (UInt64, Data)? in
+        let responses = try [UInt64(2), 4, 6, 11].compactMap { field -> (UInt64, Data)? in
             try service.blob(field).map { (field, $0) }
         }
         guard responses.count == 1, let response = responses.first, response.0 == responseField else { return false }
         let body = try P(response.1)
+        // MenuChangeResponse has no reliable page ID. Field 2 is an information
+        // message. Only a subsequent read of the alarm list confirms a write.
+        if responseField == 11 { return true }
         let settings = responseField == 6 ? try body.blob(3).map { [$0] } ?? [] : body.blobs(2)
         // Empty/error responses still reach the operation's strict decoder; never invent choices.
         guard !settings.isEmpty else { return true }

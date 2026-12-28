@@ -124,7 +124,7 @@ extension MetricKind {
         case "bodyBattery": return "身体电量按 0–100 绘制，可叠加同期压力：蓝色为休息，橙色为压力。空白表示没有可用的身体电量读数。"
         case "stress": return "蓝色为休息（0–25），黄色为低压力（26–50），橙色为中压力（51–75），红色为高压力（76–100）。灰色标记不可测，不能当成零压力。"
         case "steps", "pushes", "floors", "daily.floorsDescended": return "柱形表示该时间段内的新增数量；上方读数是全天累计。时间段来自原始记录，没有记录的时段不会补零。"
-        case "hrv": return "这是心搏间期（RR），单位毫秒，不是夜间 HRV 分数。图中仅包含 Mac 实际接收到的读数，每分钟保留最近一次；未连接期间留空。"
+        case "hrv": return "这是心跳间隔（RR），单位毫秒，不是夜间 HRV 分数。图中仅包含 Mac 实际接收到的读数，每分钟保留最近一次；未连接期间留空。"
         case "heartRate", "respiration", "spo2": return "按实际采样时间显示佳明云已同步记录及 Mac 接收的读数。血氧记录会区分连续测量、单次测量和小时均值；缺测与未同步时段留空。"
         default: return "该指标的曲线仅包含 Mac 实际接收到的读数，每分钟保留最近一次。未连接期间留空；全天累计值不等于每个时刻的增量。"
         }

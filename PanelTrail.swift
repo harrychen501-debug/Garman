@@ -11,12 +11,12 @@ struct PanelTrail {
       data.removeAll()
       owner = device
     }
-    let second = Int(floor(date.timeIntervalSince1970))
-    let bucket = second / 5
+    let bucket = TrendGrid.slot(date)
     if let newer = data[id]?[bucket], newer.date > date { return }
     data[id, default: [:]][bucket] = DayReview.Reading(date: date, value: value, recovered: false)
-    if (data[id]?.count ?? 0) > 192 {
-      data[id] = data[id]?.filter { $0.key >= bucket - 185 }
+    if (data[id]?.count ?? 0) > TrendGrid.count + 8 {
+      let last = data[id]?.keys.max() ?? bucket
+      data[id] = data[id]?.filter { $0.key >= last - TrendGrid.count - 2 }
     }
   }
   func points(_ id: String, device: String) -> [DayReview.Reading] {

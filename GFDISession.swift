@@ -84,6 +84,9 @@ final class GFDISession {
     private var ciqDeadline: Date?
     private var ciqCompletion: ((Result<Data, Error>) -> Void)?
     private var ciqRealtimeQuery: GFDIRealtimeSettingsQuery?
+    // Keep the channel reserved between the alarm editor's individual requests.
+    private var alarmOperationID: UUID?
+    var onAlarmSessionReset: (() -> Void)?
     var onBatteryReading: ((GFDIBattery.Reading) -> Void)?
     var weatherProvider: ((GFDIWeatherRequest) async throws -> WatchWeatherSnapshot)?
     var onWeatherDelivery: ((Bool) -> Void)?
@@ -273,6 +276,7 @@ final class GFDISession {
     func requestSync(includeArchivedActivities: Bool = false) {
         guard connectedToTransport else { status("请先连接手表；已保存的文件可继续上传"); return }
         guard !isSyncing else { return }
+        guard alarmOperationID == nil else { status("请等待闹钟操作完成后同步"); return }
         guard !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy else { status("请等待表盘操作完成后同步"); return }
         guard !authenticationUnsupported else { status("手表要求 Garmin 应用层加密，当前版本无法传输文件"); return }
 
@@ -346,6 +350,7 @@ final class GFDISession {
                     redirects += 1
                     let tx: UInt16 = (short & 0xfff0) == 0x2810 ? short + 0x10 : short
                     guard onTransportRedirect != nil else { status("需要切换手表蓝牙通道，当前连接器未提供通道切换"); return }
+                    invalidateAlarmSession()
                     status("正在切换可用手表蓝牙通道")
                     onTransportRedirect?(Self.uuid(short: short), Self.uuid(short: tx))
                     return
@@ -377,6 +382,7 @@ final class GFDISession {
             } else if command == 3 || command == 4 {
                 let handle = try reader.u8()
                 if handles[handle] == 1 {
+                    invalidateAlarmSession()
                     cancelWeather(); isReady = false; abortSync("手表关闭了文件同步通道")
                     if connectIQInstallBusy { finishConnectIQInstall("手表关闭了文件通道，安装未确认", success: false) }
                 }
@@ -486,12 +492,14 @@ final class GFDISession {
                 } else { send(message.response(status: 2)) }
             case 5101:
                 authenticationUnsupported = true
+                invalidateAlarmSession()
                 // No common algorithm / no saved application key. Do not start key generation,
                 // alter an existing phone bond, or imply that an encrypted session is established.
                 send(message.response(payload: Data([1, 0, 0, 0, 0, 0])))
                 abortSync("手表要求 Garmin 应用层认证；本版本尚未实现密钥配对，实时订阅可继续尝试")
             case 5102...5111:
                 authenticationUnsupported = true
+                invalidateAlarmSession()
                 send(message.response(status: 2))
                 abortSync("手表应用层加密尚未支持；没有修改手机已有配对")
             default: send(message.response(status: 2))
@@ -513,6 +521,7 @@ final class GFDISession {
         let name = try reader.string()
         let model = try reader.string()
         guard unit != 0, maxPacket >= 6 else { throw GFDIProtocolError.invalidLength }
+        if deviceInfo != nil { invalidateAlarmSession() }
         deviceInfo = GFDIDeviceInfo(protocolVersion: version, productNumber: product, unitID: unit, softwareVersion: software, maximumPacketSize: maxPacket, friendlyName: friendly, deviceName: name, modelName: model)
         onDeviceInfo?(deviceInfo!)
         var host = GFDIWriter()
@@ -667,7 +676,7 @@ final class GFDISession {
     }
 
     private func checkIdentityThenSync() {
-        guard isReady, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy else { return }
+        guard isReady, alarmOperationID == nil, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy else { return }
         if deviceInfo?.configurationFlags.contains(95) == true, let accountGUID {
             guard let bytes = GFDICoreIdentity.guidBytes(accountGUID) else { status("账户 GUID 格式无效，请重新登录佳明账户"); return }
             guard cloudIdentityMatches != false else { abortSync("手表账户 GUID 与登录账户不匹配，已停止文件同步"); return }
@@ -975,7 +984,10 @@ final class GFDISession {
         for (id, deadline) in protobufPushDeadlines where deadline < now {
             protobufPushTransfers.removeValue(forKey: id); protobufPushDeadlines.removeValue(forKey: id)
         }
-        if let deadline = ciqDeadline, deadline < now { finishConnectIQ(.failure(Failure(message: "表盘请求超时，请重新读取"))) }
+        if let deadline = ciqDeadline, deadline < now {
+            let message = alarmOperationID == nil ? "表盘请求超时，请重新读取" : "手环闹钟请求超时，请重新读取"
+            finishConnectIQ(.failure(Failure(message: message)))
+        }
         if let deadline = batteryDeadline, deadline < now { batteryFallback(now: now) }
         refreshBatteryIfNeeded(now: now)
     }
@@ -997,7 +1009,7 @@ final class GFDISession {
         guard isReady, !authenticationUnsupported, !isSyncing, !queuedSync,
               identityDeadline == nil, !handshakeCompletionPending,
               deviceInfo?.configurationFlags.contains(4) != true || handshakeCompleted,
-              !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, batteryDeadline == nil, now >= nextBatteryRefresh else { return }
+              alarmOperationID == nil, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, batteryDeadline == nil, now >= nextBatteryRefresh else { return }
         nextBatteryRefresh = now.addingTimeInterval(300)
         batteryDeadline = now.addingTimeInterval(20)
         if batteryUsesLegacy {
@@ -1077,7 +1089,7 @@ final class GFDISession {
 
     func startConnectIQSettings(appID: String, settingsData: Data?, expectedUnitID: UInt32, operationID: UUID,
                                 completion: @escaping (Result<GFDIConnectIQSettingsSnapshot, Error>) -> Void) {
-        guard !connectIQSettingsBusy, !connectIQInstallBusy, !watchFaceBusy, ciqCompletion == nil,
+        guard alarmOperationID == nil, !connectIQSettingsBusy, !connectIQInstallBusy, !watchFaceBusy, ciqCompletion == nil,
               !isSyncing, !queuedSync, canTransferFiles, connectedToTransport,
               expectedUnitID != 0, deviceInfo?.unitID == expectedUnitID,
               let uuid = UUID(uuidString: appID), let accountGUID, !accountGUID.isEmpty else {
@@ -1235,7 +1247,7 @@ final class GFDISession {
 
     func installConnectIQPackage(_ data: Data, appID: String, expectedSHA256: String, sourceMessageID: UInt64,
                                  expectedUnitID: UInt32, expectedAccountGUID: String) {
-        guard !connectIQInstallBusy, !connectIQSettingsBusy, !watchFaceBusy, ciqCompletion == nil, !isSyncing, !queuedSync else {
+        guard alarmOperationID == nil, !connectIQInstallBusy, !connectIQSettingsBusy, !watchFaceBusy, ciqCompletion == nil, !isSyncing, !queuedSync else {
             onConnectIQInstall?("请等待当前手表操作完成", false, 0); return
         }
         let normalizedAccount = expectedAccountGUID.replacingOccurrences(of: "-", with: "").lowercased()
@@ -1350,7 +1362,7 @@ final class GFDISession {
     /// Read-only inventory, requested on page entry or by the refresh action.
     @discardableResult
     func refreshWatchFaces(expectedUnitID: UInt32) -> Bool {
-        guard !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, ciqCompletion == nil else { return false }
+        guard alarmOperationID == nil, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, ciqCompletion == nil else { return false }
         guard canUseWatchFaces(expectedUnitID) else { return false }
         // Keep the last inventory visible while refreshing this connected device.
         watchFaceBusy = true
@@ -1404,7 +1416,7 @@ final class GFDISession {
     }
 
     func selectWatchFace(_ choice: GFDIWatchFaceOption, expectedUnitID: UInt32) {
-        guard !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy else { return }
+        guard alarmOperationID == nil, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy else { return }
         guard canUseWatchFaces(expectedUnitID), choice.unitID == expectedUnitID,
               let current = watchFaceChoices.first(where: { $0 == choice }), current.isSelected == false else {
             onWatchFaceStatus?("请重新读取所选设备的表盘列表", false); return
@@ -1493,6 +1505,60 @@ final class GFDISession {
                 onWatchFaceStatus?("已读取 \(inventory.apps.count) 个已安装表盘；暂未取得切换选项", false)
             } else { onWatchFaceStatus?(error.localizedDescription, false) }
         }
+    }
+
+    private func alarmChannelAvailable(unitID: UInt32) -> Bool {
+        connectedToTransport && canTransferFiles && unitID != 0 && deviceInfo?.unitID == unitID
+            && deviceInfo?.needsNativeMLR == true && identityDeadline == nil && !handshakeCompletionPending
+            && !isSyncing && !queuedSync && !connectIQSettingsBusy && !connectIQInstallBusy
+            && !watchFaceBusy && ciqCompletion == nil
+    }
+
+    func beginBandAlarmOperation(_ id: UUID, unitID: UInt32) -> Bool {
+        guard alarmOperationID == nil, alarmChannelAvailable(unitID: unitID) else { return false }
+        alarmOperationID = id
+        return true
+    }
+
+    func endBandAlarmOperation(_ id: UUID) {
+        guard alarmOperationID == id else { return }
+        alarmOperationID = nil
+        if ciqCompletion != nil { finishConnectIQ(.failure(CancellationError())) }
+    }
+
+    private func invalidateAlarmSession() {
+        // Resume the suspended caller before resetConnectIQ drops its callback.
+        if let id = alarmOperationID { endBandAlarmOperation(id) }
+        onAlarmSessionReset?()
+    }
+
+    /// Each exchange is sent once. The existing CIQ watchdog bounds both
+    /// direct replies and notification-mode replies, including menu actions.
+    func bandAlarmQuery(_ data: Data, operation id: UUID, unitID: UInt32) async throws -> Data {
+        try Task.checkCancellation()
+        guard alarmOperationID == id, alarmChannelAvailable(unitID: unitID) else {
+            throw Failure(message: "手环连接已变化，请重新读取闹钟")
+        }
+        let packet = try GFDIConnectIQ.Proto(data)
+        guard packet.fields.count == 1, let rts = try packet.blob(42),
+              try GFDIConnectIQ.Proto(rts).fields.count == 1,
+              try GFDIRealtimeSettingsQuery(data) != nil else { throw GFDIProtocolError.invalidLength }
+        let reply: Data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled, alarmOperationID == id else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                connectIQQuery(data) { continuation.resume(with: $0) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.endBandAlarmOperation(id) }
+        }
+        try Task.checkCancellation()
+        guard alarmOperationID == id, alarmChannelAvailable(unitID: unitID) else {
+            throw Failure(message: "手环连接已变化，请重新读取闹钟")
+        }
+        return reply
     }
 
     private func connectIQQuery(_ data: Data, completion: @escaping (Result<Data, Error>) -> Void) {
@@ -1624,6 +1690,7 @@ final class GFDISession {
     }
 
     private func resetConnectIQ() {
+        invalidateAlarmSession()
         if connectIQSettingsBusy { finishSettings(.failure(GFDIConnectIQSettingsError.stale)) }
         settingsLastSnapshot = nil; protobufPushTransfers.removeAll(); protobufPushDeadlines.removeAll()
         rtsCompletedNotifications.removeAll(); rtsCompletedOrder.removeAll(); ciqRealtimeQuery = nil

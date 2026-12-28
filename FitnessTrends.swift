@@ -157,13 +157,28 @@ struct FitnessHistory: Sendable {
     guard comparisonSource?.isWalking == true, comparisonSource?.calibrated != 0 else { return nil }
     return rows.first(where: { $0.kind == .vo2 })?.equivalent()
   }
+  static func energyEndpoints(_ day: DayReview) -> (start: Double, end: Double)? {
+    guard day.window.minutes == 1440 else { return nil }
+    let battery = day.track("bodyBattery").points
+    func edge(_ minute: Int) -> Double? {
+      let mid = day.window.start.addingTimeInterval(Double(minute * 60))
+      let samples = (minute - 10...minute + 10).compactMap { battery[$0] }
+      return samples.min { a, b in
+        let da = abs(a.date.timeIntervalSince(mid))
+        let db = abs(b.date.timeIntervalSince(mid))
+        return da == db ? a.date < b.date : da < db
+      }.flatMap { abs($0.date.timeIntervalSince(mid)) <= 600 ? $0.value : nil }
+    }
+    guard let morning = edge(540), let evening = edge(1080) else { return nil }
+    return (morning, evening)
+  }
   var analysis: [String] {
     var lines = [String]()
     if let observation = latest {
       let when = ReviewWindow(containing: observation.date, timeZone: zone).display(
         observation.date, format: "yyyy-MM-dd HH:mm")
       lines.append(
-        "最近一次手环 VO2 max 估算 " + DayReview.number(observation.vo2, decimals: 1) + " mL/kg/min，更新于 "
+        "最近一次手环 VO₂max 估算 " + DayReview.number(observation.vo2, decimals: 1) + " mL/kg/min，更新于 "
           + when + "，" + observation.source.label + "，不是实验室实测。")
     }
     let trends = rows.compactMap(\.summary)
@@ -211,7 +226,7 @@ struct FitnessHistory: Sendable {
       let points = byType[source]!
       let values = days.map { day in points.first(where: { day.window.contains($0.date) })?.vo2 }
       if let item = FitnessTrend(
-        .vo2, "VO2 max", "mL/kg/min", source.label + "，同来源设备估算，取每日末次。", values, minimum: 3)
+        .vo2, "VO₂max", "mL/kg/min", source.label + "，同来源设备估算，取每日末次。", values, minimum: 3)
       {
         result.append(item)
         picked = source
@@ -230,25 +245,8 @@ struct FitnessHistory: Sendable {
     add(.nightPulse, "睡眠心率", "次/分", "按明确睡眠标记的同分钟心率取中位数。", nights.map { nightlyMedian($0.pulse) })
     add(.breathing, "睡眠呼吸", "次/分", "按明确睡眠标记的同分钟呼吸取中位数。", nights.map { nightlyMedian($0.breathing) })
     add(.temperature, "夜间皮温偏差", "°C", "相对于手环基线。", days.map { $0.last["skinDelta"]?.value })
-    let energy = days.map { day -> Double? in
-      guard day.window.minutes == 1440 else { return nil }
-      let battery = day.track("bodyBattery").points
-      func edge(_ minute: Int) -> Double? {
-        let samples = (minute - 10...minute + 10).compactMap { battery[$0] }
-        return samples.min { a, b in
-          let mid = day.window.start.addingTimeInterval(Double(minute * 60))
-          let da = abs(a.date.timeIntervalSince(mid))
-          let db = abs(b.date.timeIntervalSince(mid))
-          return da == db ? a.date < b.date : da < db
-        }.flatMap {
-          abs($0.date.timeIntervalSince(day.window.start) - Double(minute * 60)) <= 600
-            ? $0.value : nil
-        }
-      }
-      guard let morning = edge(540), let evening = edge(1080) else { return nil }
-      return morning - evening
-    }
-    add(.energy, "日间电量净降", "点", "09时减18时，端点容差10分钟，负数为净增加。", energy)
+    let energy = days.map { day in Self.energyEndpoints(day).map { $0.start - $0.end } }
+    add(.energy, "电量消耗", "点", "09时减18时，端点容差10分钟，负数为净增加。", energy)
     let events = days.map { $0.activities.values.sorted { $0.start > $1.start } }
     let comparable = events.suffix(28).reversed().flatMap { $0 }.first {
       $0.sport == 11 && $0.end.timeIntervalSince($0.start) >= 300
@@ -262,7 +260,7 @@ struct FitnessHistory: Sendable {
         return PersonalBaseline.quantile(valid, 0.5)
       }
       add(
-        .drop, "步行后回落", "次/分", anchor.name + "时长上下25%，末5分均心率减结束后5–10分均值，非标准恢复值。", drops, minimum: 3)
+        .drop, "步行缓和", "次/分", anchor.name + "时长上下25%，末5分均心率减结束后5–10分均值，非标准恢复值。", drops, minimum: 3)
     }
     rows = result
   }

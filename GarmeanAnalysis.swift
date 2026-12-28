@@ -33,15 +33,20 @@ import Darwin
     private var preparedZone:TimeZone?
 
     /// Only a button action can enter here. The review button never starts Codex.
-    func run(_ model:AppModel,inspectOnly:Bool=false,mode:InstrumentDemo = .resting,online:Bool=true) {
+    func run(_ model:AppModel,inspectOnly:Bool=false,mode:InstrumentDemo = .resting,online:Bool=true,question raw:String?=nil) {
         guard !busy else {return}
         error="";text="";packet=nil
+        let question=raw.flatMap(AnalysisPacket.cleanQuestion)
+        guard raw == nil || question != nil else {
+            error="请输入 1 到 200 字的问题。";return
+        }
         let instructions:String
         do { instructions=try AnalysisPacket.loadInstructions() }
         catch {self.error="无法读取随应用打包的分析提示词。";return}
         if model.preview {
             packet=mode.evidence(connected:online,instructions:instructions)
-            if !inspectOnly {text=mode.answer(connected:online)}
+            packet?.question=question
+            if !inspectOnly {sendPrepared(model,mode:mode,online:online)}
             return
         }
         guard !model.isClearingReadingHistory,!model.isMaintainingLocalStorage,
@@ -72,7 +77,7 @@ import Darwin
             for (key,date,value) in recent {archive.add(key,at:date,value:value,recovered:false)}
             for (key,item) in live.values {archive.add(key,at:item.date,value:item.value,recovered:false)}
             try Task.checkCancellation()
-            return PersonalAnalysis.make(archive,live:live,instructions:instructions)
+            return PersonalAnalysis.make(archive,live:live,instructions:instructions,question:question)
         }
         reader=Task { @MainActor [weak self,weak model] in
             let result=await withTaskCancellationHandler(operation:{await work.result},onCancel:{work.cancel()})
@@ -96,8 +101,14 @@ import Darwin
     func sendPrepared(_ model:AppModel,mode:InstrumentDemo = .resting,online:Bool=true) {
         guard !busy,let packet else {return}
         error=""
-        if model.preview {text=mode.answer(connected:online);return}
-        guard packet.hasEvidence else {error="今天尚无有效样本。历史不能代替当前读数，未发送摘要。";return}
+        if model.preview {
+            text=packet.question.map {mode.reply(to:$0,connected:online)} ?? mode.answer(connected:online)
+            return
+        }
+        guard packet.hasEvidence else {
+            error=packet.question == nil ? "今天尚无有效样本。历史不能代替当前读数，未发送摘要。" : "没有可用的手环记录，未发送问题。"
+            return
+        }
         guard packet.valid(at:Date()),preparedFor==model.bluetooth.reviewArchiveID,
               preparedHistory==model.localHistoryGeneration,preparedZone==TimeZone.current,
               preparedLink==model.bluetooth.connectedSince,
@@ -113,7 +124,7 @@ import Darwin
                 Task { @MainActor [weak self] in
                     guard let self,self.process === finished else {return}
                     self.timeout?.cancel();self.timeout=nil;self.process=nil;self.busy=false
-                    if let result {self.text=result}
+                    if let result {self.text=packet.displayText(result)}
                     else {self.error="分析未完成，请检查网络、Codex CLI 版本和登录状态。"}
                 }
             }

@@ -1,5 +1,25 @@
 import Foundation
 
+/// One absolute timeline for the live plot, its in-memory cache and HRV.
+/// The newest slot is still being sampled. Only completed slots become dots,
+/// so all points advance together and new samples cannot move older ones.
+struct TrendGrid: Sendable {
+  static let count = 82
+  static let interval = 900.0 / Double(count)
+  private let first: Int
+  static func slot(_ date: Date) -> Int {
+    Int(floor(date.timeIntervalSince1970 * Double(count) / 900))
+  }
+  init(_ now: Date) { first = Self.slot(now) - Self.count }
+  var start: Date {
+    Date(timeIntervalSince1970: Double(first) * 900 / Double(Self.count))
+  }
+  func column(_ date: Date) -> Int? {
+    let index = Self.slot(date) - first
+    return (0..<Self.count).contains(index) ? index : nil
+  }
+}
+
 /// A local civil day. Using two midnights avoids treating DST days as 24 hours.
 struct ReviewWindow: Equatable, Sendable {
   let start: Date
@@ -49,6 +69,46 @@ struct ReviewWindow: Equatable, Sendable {
   }
 }
 
+/// FIT 346 (sleep_assessment). Slots 11 and 15 are a count and an average,
+/// respectively. The other fields are independent scores supplied by the band.
+/// Do not compute missing subscores from one another.
+enum SleepAssessment {
+  struct Field: Sendable {
+    let number: Int
+    let key: String
+    let name: String
+    var unit: String { number == 11 ? "次" : "%" }
+    var scale: Int { number == 15 ? 100 : 1 }
+    var maximum: Int { number == 11 ? 254 : 100 }
+    init(_ number: Int, _ key: String, _ name: String) {
+      self.number = number
+      self.key = key
+      self.name = name
+    }
+    func decoded(_ raw: Int) -> Double? {
+      guard (0...maximum * scale).contains(raw) else { return nil }
+      return Double(raw) / Double(scale)
+    }
+  }
+  static let fields: [Field] = [
+    Field(6, "sleepScore", "睡眠总分"),
+    Field(7, "sleepQuality", "睡眠质量"),
+    Field(8, "sleepRecovery", "睡眠恢复"),
+    Field(4, "sleepDurationScore", "睡眠时长分"),
+    Field(3, "deepSleepScore", "深睡评分"),
+    Field(5, "lightSleepScore", "浅睡评分"),
+    Field(9, "remSleepScore", "快速眼动分"),
+    Field(0, "combinedAwakeScore", "清醒综合分"),
+    Field(1, "awakeTimeScore", "清醒时长分"),
+    Field(2, "awakeningsCountScore", "醒来次数分"),
+    Field(10, "sleepRestlessnessScore", "睡眠躁动分"),
+    Field(14, "interruptionsScore", "睡眠中断分"),
+    Field(11, "awakenings", "醒来次数"),
+    Field(15, "sleepStress", "睡眠压力"),
+  ]
+  static let byKey = Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0) })
+}
+
 /// Only the requested band and the selected date feed this projection.
 /// Recovered samples stay local to this struct. They never enter AppModel.metrics.
 struct DayReview: Sendable {
@@ -68,7 +128,8 @@ struct DayReview: Sendable {
     var fromBand: Int { points.values.lazy.filter { $0.recovered }.count }
     var mean: Double? {
       guard !points.isEmpty else { return nil }
-      return points.values.reduce(0.0) { $0 + $1.value } / Double(size)
+      // Stable summation order keeps a half-pixel trend from shifting on redraw.
+      return points.keys.sorted().reduce(0.0) { $0 + points[$1]!.value } / Double(size)
     }
     var bounds: (low: Double, high: Double)? {
       guard let lo = points.values.map(\.value).min(), let hi = points.values.map(\.value).max()
@@ -131,15 +192,13 @@ struct DayReview: Sendable {
     "moderateMinutes": 0...1440, "vigorousMinutes": 0...1440, "fitPushes": 0...999999,
   ]
   private static let nights: [String: ClosedRange<Double>] = [
-    "sleepScore": 0...100, "nightHRV": 0.00001...512, "skinDelta": (-20)...20,
+    "nightHRV": 0.00001...512, "skinDelta": (-20)...20,
     "sleepNeed": 1...1440,
     "weeklyHRV": 0.001...512, "highHRV": 0.001...512,
     "balancedHRVLow": 0.001...512, "balancedHRVHigh": 0.001...512, "hrvStatus": 1...4,
     "restingHR": 1...254, "dayRestingHR": 1...254, "skinWeekDelta": (-20)...20,
     "disruptionSeverity": 0...3,
-    "sleepQuality": 0...100, "sleepRecovery": 0...100, "awakenings": 0...254,
-    "sleepStress": 0...100,
-  ]
+  ].merging(SleepAssessment.byKey.mapValues { 0.0...Double($0.maximum) }) { _, bound in bound }
   mutating func add(_ id: String, at date: Date, value: Double, recovered: Bool) {
     guard window.contains(date), value.isFinite else { return }
     let minute = Int(date.timeIntervalSince(window.start) / 60)
@@ -183,6 +242,10 @@ struct DayReview: Sendable {
   mutating func add(_ session: Activity) {
     guard window.contains(session.start), session.end > session.start, session.end <= window.end
     else { return }
+    // Ignore accidental taps in the review and its derived statistics only.
+    // A valid timer excludes pauses. Elapsed time is the fallback when absent.
+    let seconds = session.timerSeconds.map { Double($0) } ?? session.end.timeIntervalSince(session.start)
+    guard seconds >= 30 else { return }
     activities[session.start] = session
   }
   func stageColumns(_ count: Int) -> [Int: Int] {

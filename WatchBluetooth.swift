@@ -32,6 +32,12 @@ final class WatchBluetooth: NSObject, ObservableObject {
     @Published var nearby: [NearbyWatch] = []
     @Published var gatt: [GATTEntry] = []
     @Published var availableMetrics: Set<MetricKind> = []
+    @Published private(set) var bandAlarms: [BandAlarm] = []
+    @Published private(set) var alarmsLoaded = false
+    @Published private(set) var alarmBusy = false
+    @Published private(set) var alarmMessage = ""
+    private var alarmOperationID: UUID?
+    private var alarmWritePending = false
     @Published private(set) var connectIQSettingsBusy = false
     @Published private(set) var connectIQSettingsStatus = ""
     @Published private(set) var connectIQSettingsSnapshot: GFDIConnectIQSettingsSnapshot?
@@ -39,7 +45,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     @Published private(set) var connectIQInstallStatus = ""
     @Published private(set) var connectIQInstallProgress: Double = 0
     var canInstallConnectIQ: Bool {
-        isConnected && protocolReady && canSyncFiles && !isTransferringFiles
+        isConnected && protocolReady && canSyncFiles && !isTransferringFiles && !alarmBusy
             && !connectIQInstallBusy && !connectIQSettingsBusy && !watchFaceBusy && !watchFaceOpenBusy
     }
     @Published private(set) var canOpenInstalledWatchFace = false
@@ -90,8 +96,8 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
     @Published private(set) var sessionActivated = false
     var onSample: ((MetricSample) -> Void)?
-    // Only single-interval packets may enter the live beat accumulator.
-    var onInterval: ((Double?, Date) -> Void)?
+    // Preserve the source even for a malformed packet. Only that stream resets.
+    var onInterval: ((Double?, Int, LiveHRVStreams.Source, Date, UInt32?) -> Void)?
     var onUnavailable: ((MetricKind, String) -> Void)?
     var onLog: ((String) -> Void)?
     var accountGUID: String?
@@ -102,6 +108,98 @@ final class WatchBluetooth: NSObject, ObservableObject {
     var weatherProvider: ((GFDIWeatherRequest) async throws -> WatchWeatherSnapshot)?
     var onWeatherDelivery: ((Bool) -> Void)?
     private var weatherEnabled = false
+
+    func readBandAlarms() {
+        performBandAlarm { send in
+            try await BandAlarmService.read(send: send)
+        }
+    }
+
+    func saveBandAlarm(_ original: BandAlarm?, minutes: Int, smart: Bool) {
+        guard !alarmBusy else { return }
+        guard (0..<1440).contains(minutes) else { alarmMessage = "闹钟时间无效"; return }
+        if let original, original.minutes == minutes, original.smart == smart { return }
+        performBandAlarm(original, confirmation: "手环已确认保存闹钟") { send in
+            try await BandAlarmService.save(original, minutes: minutes, smart: smart, send: send)
+        }
+    }
+
+    func setAlarmEnabled(_ original: BandAlarm, enabled: Bool) {
+        guard original.enabled != enabled else { return }
+        performBandAlarm(original, confirmation: enabled ? "手环已确认启用闹钟" : "手环已确认关闭闹钟") { send in
+            try await BandAlarmService.setEnabled(original, enabled: enabled, send: send)
+        }
+    }
+
+    func deleteBandAlarm(_ original: BandAlarm) {
+        performBandAlarm(original, confirmation: "手环已确认删除闹钟") { send in
+            try await BandAlarmService.delete(original, send: send)
+        }
+    }
+
+    private func clearBandAlarms() {
+        alarmOperationID = nil
+        bandAlarms = []
+        alarmsLoaded = false
+        alarmMessage = alarmWritePending ? "连接已变化，闹钟更改可能已生效，请重新读取。" : ""
+        alarmWritePending = false
+        alarmBusy = false
+    }
+
+    private typealias AlarmSend = (Data) async throws -> Data
+    private func performBandAlarm(_ original: BandAlarm? = nil, confirmation: String? = nil,
+                                  run: @escaping @MainActor (AlarmSend) async throws -> [BandAlarm]) {
+        guard !alarmBusy else { return }
+        guard isConnected, protocolReady, canSyncFiles, let session, let info = session.deviceInfo,
+              info.needsNativeMLR, info.unitID != 0 else {
+            alarmMessage = "请先连接手环并等待蓝牙通道就绪"; return
+        }
+        if confirmation != nil, !alarmsLoaded { alarmMessage = "请先读取手环闹钟"; return }
+        if let original {
+            guard original.editable, bandAlarms.contains(original) else {
+                alarmMessage = "这条闹钟只读或已变化，请重新读取"; return
+            }
+        }
+        let id = UUID()
+        guard !watchFaceOpenBusy, session.beginBandAlarmOperation(id, unitID: info.unitID) else {
+            alarmMessage = "手环正忙，请等待当前操作完成"; return
+        }
+        alarmOperationID = id
+        alarmWritePending = confirmation != nil
+        alarmBusy = true
+        alarmMessage = alarmWritePending ? "正在更改并核对手环闹钟…" : "正在读取手环闹钟…"
+        Task { @MainActor [weak self] in
+            defer { session.endBandAlarmOperation(id) }
+            guard let self, self.session === session, self.alarmOperationID == id else { return }
+            defer {
+                if self.alarmOperationID == id {
+                    self.alarmOperationID = nil
+                    self.alarmWritePending = false
+                    self.alarmBusy = false
+                }
+            }
+            do {
+                let alarms = try await run { data in
+                    try await session.bandAlarmQuery(data, operation: id, unitID: info.unitID)
+                }
+                guard self.session === session, self.alarmOperationID == id else { return }
+                guard self.isConnected, self.protocolReady, session.canTransferFiles,
+                      session.deviceInfo?.unitID == info.unitID else { self.clearBandAlarms(); return }
+                self.bandAlarms = alarms
+                self.alarmsLoaded = true
+                self.alarmMessage = confirmation ?? (alarms.isEmpty ? "手环未返回已设闹钟" : "已读取 \(alarms.count) 个手环闹钟")
+            } catch {
+                guard self.session === session, self.alarmOperationID == id else { return }
+                self.bandAlarms = []
+                self.alarmsLoaded = false
+                if self.alarmWritePending {
+                    self.alarmMessage = "未能确认结果，更改可能已生效，请重新读取手环闹钟。"
+                } else {
+                    self.alarmMessage = "未能读取手环闹钟，请检查手环连接后重新读取。"
+                }
+            }
+        }
+    }
 
     func configureWeather(enabled: Bool) {
         weatherEnabled = enabled
@@ -177,7 +275,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     /// Read-only SDK application-info query; this is not a watch-face selection API.
     /// A successful result reports installed version, not active/current state.
     func probeConnectIQApplication(appID: String, expectedUnitID: UInt32) {
-        guard !watchFaceOpenBusy, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, !isTransferringFiles else { return }
+        guard !alarmBusy, !watchFaceOpenBusy, !watchFaceBusy, !connectIQInstallBusy, !connectIQSettingsBusy, !isTransferringFiles else { return }
         guard UUID(uuidString: appID) != nil, isConnected, protocolReady, expectedUnitID != 0,
               session?.deviceInfo?.unitID == expectedUnitID, selected != nil, ciqRX != nil, ciqTX != nil else {
             watchFaceOpenStatus = "请连接同一手表后检查应用"; return
@@ -514,6 +612,10 @@ final class WatchBluetooth: NSObject, ObservableObject {
         sessionStarted = true
         let engine = GFDISession(storageDirectory: archiveRegion.receiveDirectory(root: AppPaths.directory("Received")))
         session = engine
+        engine.onAlarmSessionReset = { [weak self, weak engine] in
+            guard let self, let engine, self.session === engine else { return }
+            self.clearBandAlarms()
+        }
         engine.configureWeather(enabled: weatherEnabled)
         engine.weatherProvider = { [weak self] query in
             guard let provider = self?.weatherProvider else { throw CancellationError() }
@@ -555,15 +657,25 @@ final class WatchBluetooth: NSObject, ObservableObject {
             self.liveSampleCount += 1; self.lastLiveSampleAt = Date()
             self.onSample?(MetricSample(kind: .watchBattery, value: reading.percent, source: "Garmin 手表电池"))
         }
+        // This closure is created per session. A repeated timed interval
+        // must not refresh the raw RR, its journal or its arrival timestamp.
+        var lastTimedRR: Data?
         engine.onRealtimeData = { [weak self,weak engine] serviceID, data in
             guard let self,let engine,self.session === engine else { return }
+            let received = Date()
             do {
                 let (kind, value) = try MetricPacketParser.realtime(service: serviceID, data: data)
-                if serviceID==12 {self.onInterval?(data.count==2 ? value:nil,Date())}
+                if serviceID == 12 {
+                    let counter = LiveHRV.counter(in: data)
+                    if counter != nil && data == lastTimedRR { return }
+                    lastTimedRR = counter == nil ? nil : data
+                    self.onInterval?(value, data.count, .multiLink, received, counter)
+                }
                 self.availableMetrics.insert(kind)
                 self.liveSampleCount += 1; self.lastLiveSampleAt = Date()
                 self.onSample?(MetricSample(kind: kind, value: value, source: "Garmin 实时\(kind.definition.title)"))
             } catch {
+                if serviceID == 12 { self.onInterval?(nil, data.count, .multiLink, received, nil) }
                 let kind = MetricKind.allCases.first { $0.definition.service == serviceID }
                 if let kind { self.onUnavailable?(kind, "手表暂未提供有效读数") }
             }
@@ -615,11 +727,15 @@ final class WatchBluetooth: NSObject, ObservableObject {
         }
         if let kind = MetricKind.allCases.first(where: { $0.definition.characteristic.map { CBUUID(nsuuid: GFDISession.uuid(short: $0)) } == characteristic.uuid }),
            let service = kind.definition.service, ![6, 7, 13].contains(service) {
+            let received = Date()
             do {
                 let (_, value) = try MetricPacketParser.realtime(service: service, data: data)
-                if service==12 {onInterval?(data.count==2 ? value:nil,Date())}
+                if service == 12 { onInterval?(value, data.count, .gatt, received, nil) }
                 availableMetrics.insert(kind); liveSampleCount += 1; lastLiveSampleAt = Date(); onSample?(MetricSample(kind: kind, value: value, source: "Garmin 实时\(kind.definition.title)"))
-            } catch { onUnavailable?(kind, "手表暂未提供有效读数") }
+            } catch {
+                if service == 12 { onInterval?(nil, data.count, .gatt, received, nil) }
+                onUnavailable?(kind, "手表暂未提供有效读数")
+            }
             return
         }
         let kind: MetricKind

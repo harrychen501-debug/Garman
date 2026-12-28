@@ -75,6 +75,9 @@ extension DayReview {
       "sleepScore": 82.0, "nightHRV": 48.0, "skinDelta": -0.35, "sleepNeed": 480.0,
       "weeklyHRV": 49.1, "highHRV": 63.0, "balancedHRVLow": 44.0, "balancedHRVHigh": 57.0,
       "hrvStatus": 4.0, "dayRestingHR": 55.0, "skinWeekDelta": -0.12, "disruptionSeverity": 1.0,
+      "sleepDurationScore": 79.0, "deepSleepScore": 84.0, "lightSleepScore": 80.0,
+      "remSleepScore": 82.0, "combinedAwakeScore": 85.0, "awakeTimeScore": 88.0,
+      "awakeningsCountScore": 82.0, "sleepRestlessnessScore": 76.0, "interruptionsScore": 87.0,
       "sleepQuality": 81.0, "sleepRecovery": 78.0, "awakenings": 2.0, "sleepStress": 17.3,
     ] {
       report.add(key, at: stamp(402), value: v, recovered: true)

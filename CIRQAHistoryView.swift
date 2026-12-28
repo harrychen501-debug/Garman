@@ -248,12 +248,37 @@ private struct BandFITSummary {
     private(set) var fitnessSamples=[FitnessSample]()
     private(set) var recordedNaps = [BandNap]()
     private var fileNotes=[String]()
+    // FIT 211.0 and 211.1 are independently optional. Track the newest
+    // measurement of each field, including when the rows are out of order.
+    private var restingRate=[Int:(stamp:Int, bpm:Int)]()
     private var wristRange=SampleRange()
     private var hrvRange=SampleRange()
-    private var countUndated=0
+    private var assessment=[Int:(stamp:Int, value:Double)]()
     private mutating func reviewFields(_ message:Int,_ row:[Int:Int],at t:Int,zones:[Double?]) {
         func valid(_ stamp:Int)->Bool {(0x10000000...cutoff).contains(stamp)}
         func date(_ stamp:Int)->Date {Date(timeIntervalSince1970:Double(stamp)+631065600)}
+        if message==211 && !collectReview {
+            guard valid(t) else {return}
+            for id in [0,1] {
+                guard let bpm=row[id], (1...254).contains(bpm), t >= (restingRate[id]?.stamp ?? 0) else {continue}
+                restingRate[id]=(t,bpm)
+            }
+            return
+        }
+        if message==346 {
+            // Missing timestamps stay in the file detail only. Never assign a
+            // different message's time, the file date, or a future timestamp.
+            guard valid(t) || (t==0 && !collectReview) else {return}
+            for item in SleepAssessment.fields {
+                guard let raw=row[item.number],let value=item.decoded(raw) else {continue}
+                if collectReview {
+                    timed.append(BandTimedSample(id:item.key,date:date(t),value:value))
+                } else if t >= (assessment[item.number]?.stamp ?? 0) {
+                    assessment[item.number]=(t,value)
+                }
+            }
+            return
+        }
         if message==229 {
             guard let sample=FitnessSample(fields:row,through:cutoff) else {return}
             if collectReview {fitnessSamples.append(sample)}
@@ -284,23 +309,15 @@ private struct BandFITSummary {
             case 18:
                 let facts=BandWorkout(row:row,zones:zones,elapsed:max(0,t-(row[2] ?? t))).facts
                 if !facts.isEmpty {fileNotes.append(facts)}
-            case 211:
-                if let value=row[1] ?? row[0],value>0 && value<=254 {note(row[1]==nil ? "静息心率":"当日静息心率",Double(value)," bpm")}
-            case 346:
-                if let a=row[11]{note("醒来次数",Double(a))}
-                if let q=row[7],q<=100 {note("睡眠质量分",Double(q))}
-                if let r=row[8],r<=100 {note("睡眠恢复分",Double(r))}
-                if let x=row[15],x<=10000 {note("睡眠平均压力",Double(x)/100)}
-                if !valid(t) {countUndated+=1}
             case 370:
-                if let v=row[0],v>0 {note("HRV 7 d",Double(v)/128," ms")}
-                if let v=row[2],v>0 {note("夜间 HRV 峰值",Double(v)/128," ms")}
+                if let v=row[0],v>0 {note("7日 HRV 均值",Double(v)/128," ms")}
+                if let v=row[2],v>0 {note("夜间 5 分钟 HRV 最高值",Double(v)/128," ms")}
                 if let a=row[4],let b=row[5],a>0,b>=a {
-                    fileNotes.append("HRV 基线 "+PersonalAnalysis.n(Double(a)/128)+"–"+PersonalAnalysis.n(Double(b)/128)+" ms")
+                    fileNotes.append("HRV 平衡范围 "+PersonalAnalysis.n(Double(a)/128)+"–"+PersonalAnalysis.n(Double(b)/128)+" ms")
                 }
                 if let v=row[6],let label=DayReview.hrvStatus(Double(v)) {fileNotes.append("HRV 状态 "+label)}
             case 398:
-                if let v=row[2] {let delta=Float(bitPattern:UInt32(v));if abs(delta)<20 {note("7日皮温偏差",Double(delta)," °C")}}
+                if let v=row[2] {let delta=Float(bitPattern:UInt32(v));if abs(delta)<20 {note("7日夜间平均皮温偏差",Double(delta)," °C")}}
             case 471:
                 if let v=row[0],let label=DayReview.disruption(Double(v)) {fileNotes.append("整夜中断等级 "+label)}
             default: break
@@ -317,10 +334,22 @@ private struct BandFITSummary {
         }
         switch message {
         case 18:
-            guard let start=row[2],valid(start),t>start else {return}
-            let seconds=row[8].flatMap {$0/1000<=t-start+1 ? $0/1000:nil}
-            let details=BandWorkout(row:row,zones:zones,elapsed:t-start)
-            recordedSessions.append(.init(start:date(start),end:date(t),sport:row[5],timerSeconds:seconds,
+            guard let start=row[2],valid(start),t>=start else {return}
+            let end:Date
+            let seconds:Int?
+            if t>start {
+                end=date(t)
+                seconds=row[8].flatMap {$0/1000<=t-start+1 ? $0/1000:nil}
+            } else {
+                // Some activity files stamp a completed session at its start.
+                // Only total_elapsed_time includes pauses. Keep the fractional second.
+                guard type==4,row[253]==start,let ms=row[7],(1..<0xffff_ffff).contains(ms) else {return}
+                end=date(start).addingTimeInterval(Double(ms)/1000)
+                guard end<=Date() else {return}
+                seconds=row[8].flatMap {$0<=ms ? $0/1000:nil}
+            }
+            let details=BandWorkout(row:row,zones:zones,elapsed:Int(end.timeIntervalSince(date(start))))
+            recordedSessions.append(.init(start:date(start),end:end,sport:row[5],timerSeconds:seconds,
                                           metres:row[9].map{Double($0)/100},workout:details))
         case 55:
             // 55.3 is a steps subfield only with a matching activity type.
@@ -332,9 +361,6 @@ private struct BandFITSummary {
         case 211:field(0,"restingHR");field(1,"dayRestingHR")
         case 275:field(0,"stage")
         case 304:field(1,"fitSteps")
-        case 346:
-            field(6,"sleepScore");field(7,"sleepQuality");field(8,"sleepRecovery")
-            field(11,"awakenings");field(15,"sleepStress",100)
         case 370:
             field(0,"weeklyHRV",128);field(1,"nightHRV",128);field(2,"highHRV",128)
             field(4,"balancedHRVLow",128);field(5,"balancedHRVHigh",128);field(6,"hrvStatus")
@@ -361,12 +387,13 @@ private struct BandFITSummary {
     var heart: Int?
     var heartTime = 0
     var stepPeak: Int?
-    var sleepScore: Int?
     var sleepNeed: Int?
     var usualNeed: Int?
     var hrv: Int?
     var skinDelta: Float?
-    var hasNight: Bool { sleepScore != nil || sleepNeed != nil || hrv != nil || skinDelta != nil }
+    var hasNight: Bool {
+        sleepNeed != nil || hrv != nil || skinDelta != nil || assessment.values.contains { $0.stamp > 0 }
+    }
     var oxygen: Int?
     var stress: Int?
     var sport: Int?
@@ -404,12 +431,17 @@ private struct BandFITSummary {
             let name = sleepNeed == nil ? "通常睡眠需求" : "建议睡眠"
             parts.append("\(name) \(duration(minutes))（社区解析，非实睡时长）")
         }
-        if let sleepScore { parts.append("睡眠评分 \(sleepScore)") }
+        for item in SleepAssessment.fields {
+            guard let reading=assessment[item.number] else {continue}
+            let note=reading.stamp==0 ? "（无独立时间，仅在文件内展示）":""
+            parts.append(item.name+" "+PersonalAnalysis.n(reading.value,2)+item.unit+note)
+        }
+        if let daily=restingRate[1] {parts.append("当日静息心率 \(daily.bpm) bpm")}
+        if let weekly=restingRate[0] {parts.append("7 天静息 \(weekly.bpm) bpm")}
         if stages > 0 { parts.append("睡眠阶段记录 \(stages) 条") }
         if let delta=skinDelta { parts.append(String(format:"夜间皮温较基线 %+.2f °C",delta)) }
         if let hrv { parts.append("夜间 HRV \(String(format: "%.1f", Double(hrv) / 128)) ms") }
         parts+=fileNotes
-        if countUndated>0 {parts.append("睡眠评估无独立时间，仅在文件内展示")}
         if let s=wristRange.label("手腕温度",unit:" °C",scale:1000){parts.append(s)}
         if let s=hrvRange.label("分时 HRV",unit:" ms",scale:128){parts.append(s)}
         if let stepPeak { parts.append("步数计数峰值 \(stepPeak)") }
@@ -418,7 +450,7 @@ private struct BandFITSummary {
                 pulseRange.label("心率", unit: " bpm"),
                 oxygenRange.label("血氧", unit: "%"),
                 breathRange.label("呼吸频率", unit: " brpm", scale: 100),
-                stressRange.label("压力", unit: " pts")
+                stressRange.label("压力", unit: "%")
             ].compactMap { $0 }
             if !lines.isEmpty { parts.append(lines.joined(separator: "\n")) }
             if let heart { parts.append("末次心率 \(heart) bpm") }
@@ -426,7 +458,7 @@ private struct BandFITSummary {
         }
         if let heart { parts.append("末次心率 \(heart) bpm（\(heartCount) 条）") }
         if let oxygen { parts.append("末次血氧 \(oxygen)%") }
-        if let stress { parts.append("末次压力 \(stress)") }
+        if let stress { parts.append("末次压力 \(stress)%") }
         return parts.isEmpty ? "已读取 \(messages) 条 FIT 消息，暂无可展示的指标" : parts.joined(separator: "  ·  ")
     }
 
@@ -445,7 +477,6 @@ private struct BandFITSummary {
             if (kind == 1 || kind == 6), let n = row[3] ?? row[9] { stepPeak = max(stepPeak ?? 0, n) }
         case 304: if let n = row[1] { stepPeak = max(stepPeak ?? 0, n) }
         case 275: stages += 1
-        case 346: if let score = row[6], score <= 100 { sleepScore = score }
         case 370: if let value = row[1] { hrv = value }
         case 398:
             if let bits=row[1] {
@@ -598,6 +629,19 @@ private struct BandFITSummary {
                         if f.base==8 && f.length==4 {row[f.id]=number(pos,4,def.big)}
                         continue
                     }
+                    // FIT sleep_assessment values are scalar uint8 except
+                    // average_stress_during_sleep, a uint16 scaled by 100.
+                    if def.message==346 {
+                        if f.id==15 {
+                            guard f.base==4, f.length==2 else {continue}
+                        } else if f.id==253 {
+                            guard f.base==6, f.length==4 else {continue}
+                        } else {
+                            guard f.base==2, f.length==1 else {continue}
+                        }
+                    }
+                    // Session elapsed time is a scalar FIT uint32 in milliseconds.
+                    if def.message==18 && f.id==7 && (f.base != 6 || f.length != 4) {continue}
                     switch f.base {
                     case 0,1,2,10,13: width = 1
                     case 3,4,11: width = 2

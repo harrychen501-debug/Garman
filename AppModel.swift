@@ -206,21 +206,33 @@ final class AppModel: ObservableObject {
     }
     deinit { startupTask?.cancel(); scheduledHealthRefresh?.cancel(); healthRefreshTask?.cancel() }
 
-    private var beatMeter=LiveHRV()
+    private var beatMeter=LiveHRVStreams()
     private var bandReadGate=BandReadGate()
     func liveVariability(at now:Date)->LiveHRV.Display {
-        guard !preview,!isMaintainingLocalStorage,!isClearingReadingHistory,
-              bluetooth.isConnected,let start=bluetooth.connectedSince,
-              let device=bluetooth.bandArchiveID else {return .init()}
+        guard !preview,!isMaintainingLocalStorage,!isClearingReadingHistory else {
+            return .init(statusText:"实时 HRV 采集已暂停。")
+        }
+        guard bluetooth.isConnected,let start=bluetooth.connectedSince else {
+            return .init(statusText:"手环已断开。")
+        }
+        guard let device=bluetooth.bandArchiveID else {
+            return .init(statusText:"正在等待确认手环身份。")
+        }
         return beatMeter.display(at:now,device:device,since:start)
     }
-    func clearIntervals(){beatMeter=LiveHRV()}
+    func liveHRVStatus(at now:Date)->[String:Any] {
+        guard !preview,!isMaintainingLocalStorage,!isClearingReadingHistory,
+              bluetooth.isConnected,let start=bluetooth.connectedSince,
+              let device=bluetooth.bandArchiveID else {return [:]}
+        return beatMeter.diagnostics(at:now,device:device,since:start)
+    }
+    func clearIntervals(){beatMeter=LiveHRVStreams()}
     private func configureReceivers() {
-        bluetooth.onInterval = { [weak self] value,date in
+        bluetooth.onInterval = { [weak self] value,bytes,source,date,counter in
             guard let self,!self.preview,!self.isMaintainingLocalStorage,!self.isClearingReadingHistory,
                   self.bluetooth.isConnected,let start=self.bluetooth.connectedSince,
                   let device=self.bluetooth.bandArchiveID else {return}
-            self.beatMeter.observe(value,at:date,device:device,since:start)
+            self.beatMeter.observe(value,bytes:bytes,source:source,at:date,device:device,since:start,counter:counter)
         }
         journal.onEvent = { [weak self] event in Task { @MainActor in
             guard let self else { return }
@@ -232,7 +244,6 @@ final class AppModel: ObservableObject {
         bluetooth.onSample = { [weak self] in self?.receive($0) }
         bluetooth.onUnavailable = { [weak self] kind, text in
             guard let self, self.metrics[kind]?.origin == .watch || self.metrics[kind] == nil else { return }
-            if kind.rawValue=="hrv" {self.beatMeter.invalidate()}
             self.metricNotes[kind] = text
         }
         bluetooth.onLog = { [weak self] in self?.log($0) }

@@ -50,20 +50,20 @@ extension Instrument {
   }
 }
 
-private struct AnalyzeKey: ButtonStyle {
+private struct ActionKey: ButtonStyle {
+  var index: Int
   var hovering: Bool
   func makeBody(configuration: Configuration) -> some View {
     let state: Instrument.KeyState = configuration.isPressed ? .down : hovering ? .hover : .idle
-    return Self.art[state]!.interpolation(.none)
-      .contentShape(Rectangle())
+    return Self.art[index][state]!.interpolation(.none).contentShape(Rectangle())
   }
-  private static let art: [Instrument.KeyState: Image] = Dictionary(
-    uniqueKeysWithValues:
-      Instrument.KeyState.allCases.map { state in
-        let strip = Instrument.keyPixels(state)
-        let bitmap = Instrument.bitmap(strip, width: Instrument.keyColumns.count)
-        return (state, Image(decorative: bitmap, scale: 2))
-      })
+  private static let art: [[Instrument.KeyState: Image]] = Instrument.actionColumns.indices.map { i in
+    Dictionary(uniqueKeysWithValues: Instrument.KeyState.allCases.map { state in
+      let strip = Instrument.actionPixels(i, state: state)
+      let bitmap = Instrument.bitmap(strip, width: Instrument.actionColumns[i].count)
+      return (state, Image(decorative: bitmap, scale: 2))
+    })
+  }
 }
 
 private struct LampReport: View, Equatable {
@@ -123,56 +123,380 @@ private struct Scanner: View {
   }
 }
 
-private struct BoardOverlay: View {
-  let board: YesterdayBoard
-  let height: CGFloat
-  @State private var line: String?
-  var body: some View {
-    ZStack(alignment: .topLeading) {
-      Color.clear.frame(width: 528, height: height).contentShape(Rectangle())
-        .onContinuousHover { phase in
-          switch phase {
-          case .active(let p):
-            let text = board.hit(x: Int(p.x / 1.5), y: Int(p.y / 1.5) + Instrument.headerHeight)
-            if line != text { line = text }
-          case .ended: line = nil
-          }
+// Pointer-only overlays use the panel's lamp font and never participate in layout.
+private struct MetricHintBubble: View {
+  let text: String
+  let anchor: CGRect
+  let viewport: CGFloat
+
+  private struct Label: View, Equatable {
+    let text: String
+    let width: Int
+
+    var body: some View {
+      var strip = Instrument(22)
+      for y in 0..<22 {
+        for x in 0..<width {
+          let edge = x == 0 || y == 0 || x == width - 1 || y == 21
+          strip.dot(x, y, edge ? 4 : 16)
         }
-      if let line {
-        let strip = YesterdayBoard.readout(line)
-        strip.image
-          .frame(width: 414, height: 36, alignment: .leading).clipped()
-          .accessibilityLabel(line)
-          .allowsHitTesting(false).offset(y: 1.5)
+      }
+      strip.leading(text, 7, 6, 9)
+      let cells = (0..<22).flatMap { row -> ArraySlice<UInt8> in
+        let start = row * Instrument.width
+        return strip.pixels[start..<(start + width)]
+      }
+      return Image(decorative: Instrument.bitmap(cells, width: width), scale: 2)
+        .interpolation(.none).accessibilityLabel(text)
+    }
+  }
+
+  var body: some View {
+    let width = min(336, Instrument.width(text) + 15)
+    let x = min(516 - CGFloat(width) * 1.5, max(12, anchor.minX))
+    let below = anchor.maxY + 3
+    let y = below + 33 <= viewport ? below : max(0, anchor.minY - 36)
+    return Label(text: text, width: width).equatable()
+      .fixedSize().offset(x: x, y: y)
+      .allowsHitTesting(false)
+      .transaction { $0.animation = nil }
+  }
+}
+
+private struct LiveMetricHints: View {
+  let extra: [Int]
+  let height: CGFloat
+  let active: Bool
+  @State private var selected: String?
+
+  private struct Zone: Identifiable {
+    let id: String
+    let rect: CGRect
+    let chart: CGFloat
+    init(_ name: String, _ x: Int, _ y: Int, _ w: Int, _ h: Int, chart: Int = 0) {
+      id = name
+      rect = CGRect(x: CGFloat(x) * 1.5, y: CGFloat(y - Instrument.headerHeight) * 1.5,
+                    width: CGFloat(w) * 1.5, height: CGFloat(h) * 1.5)
+      self.chart = CGFloat(chart) * 1.5
+    }
+  }
+
+  private var zones: [Zone] {
+    var result = (0..<6).map { i in
+      Zone(i == 2 ? "HRV" : Instrument.labels[i], i < 3 ? 14 : 256,
+           76 + (i % 3) * 78, i < 3 ? 85 : 82, 50, chart: 20)
+    }
+    for (r, group) in [Instrument.totals, extra].enumerated() where !group.isEmpty {
+      let pitch = 324 / group.count
+      for (col, i) in group.enumerated() {
+        result.append(Zone(Instrument.labels[i], 14 + col * pitch, 310 + r * 57, pitch, 57))
       }
     }
+    return result
+  }
+
+  var body: some View {
+    let regions = zones
+    ZStack(alignment: .topLeading) {
+      ForEach(regions) { item in
+        Color.clear.frame(width: item.rect.width, height: item.rect.height)
+          .contentShape(Rectangle())
+          .onHover { inside in
+            if inside && active { selected = item.id }
+            else if selected == item.id { selected = nil }
+          }
+          .accessibilityHidden(true)
+          .offset(x: item.rect.minX, y: item.rect.minY)
+      }
+    }
+    .frame(width: 528, height: height, alignment: .topLeading)
+    .overlay(alignment: .topLeading) {
+      if active, let item = regions.first(where: { $0.id == selected }) {
+        let anchor = CGRect(x: item.rect.minX, y: item.rect.minY,
+                            width: item.rect.width, height: item.rect.height + item.chart)
+        MetricHintBubble(text: Instrument.metricExplanation(item.id), anchor: anchor, viewport: height)
+      }
+    }
+    .onChange(of: active) { _, visible in if !visible { selected = nil } }
+    .onChange(of: extra) { _, _ in selected = nil }
+  }
+}
+
+private struct BoardScrollOrigin: PreferenceKey {
+  static let defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+// Keep pointer tracking and scroll offsets below the rasterization boundary.
+// The bitmap is rebuilt only when BoardFace receives a new board.
+private struct BoardViewport: View {
+  let board: YesterdayBoard
+  let rail: Image
+  let chart: Image
+  let contentHeight: CGFloat
+  let viewport: CGFloat
+  let active: Bool
+  let warning: String?
+  @State private var pointer: CGPoint?
+  @State private var origin: CGFloat = 0
+  @Namespace private var scrollSpace
+
+  private var cell: (x: Int, y: Int)? {
+    guard active, let point = pointer, point.y >= 0, point.y < viewport else { return nil }
+    let y = point.y - origin
+    guard y >= 0, y < contentHeight else { return nil }
+    return (Int(floor(point.x / 1.5)), Int(floor(y / 1.5)) + 64)
+  }
+
+  private var hit: String? { cell.flatMap { board.hit(x: $0.x, y: $0.y) } }
+
+  @ViewBuilder private var content: some View {
+    if contentHeight > viewport {
+      ScrollView(.vertical, showsIndicators: false) {
+        chart.background {
+          GeometryReader { proxy in
+            Color.clear.preference(
+              key: BoardScrollOrigin.self, value: proxy.frame(in: .named(scrollSpace)).minY)
+          }
+        }
+      }
+      .coordinateSpace(name: scrollSpace)
+      .onPreferenceChange(BoardScrollOrigin.self) { origin = $0 }
+    } else {
+      chart
+    }
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      rail.overlay(alignment: .topLeading) {
+        let reading = hit
+        if active, let line = reading.map({ warning == nil ? $0 : "旧记录 " + $0 }) ?? warning {
+          YesterdayBoard.readout(line).image
+            .frame(width: reading == nil ? 180 : 414, height: 36, alignment: .leading).clipped()
+            .accessibilityLabel(line)
+            .allowsHitTesting(false).offset(y: 1.5)
+        }
+      }
+      content.frame(width: 528, height: viewport, alignment: .topLeading)
+        .overlay(alignment: .topLeading) {
+          if let cell, let hint = board.hint(x: cell.x, y: cell.y) {
+            let anchor = CGRect(
+              x: CGFloat(hint.x) * 1.5, y: CGFloat(hint.y - 64) * 1.5 + origin,
+              width: CGFloat(hint.w) * 1.5, height: CGFloat(hint.h) * 1.5)
+            MetricHintBubble(text: hint.text, anchor: anchor, viewport: viewport)
+          }
+        }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+          switch phase {
+          case .active(let p): if active { pointer = p }
+          case .ended: pointer = nil
+          }
+        }
+    }
+    .onChange(of: active) { _, visible in if !visible { pointer = nil } }
+    .onChange(of: viewport) { _, height in if height >= contentHeight { origin = 0 } }
   }
 }
 
 private struct BoardFace: View, Equatable {
   let board: YesterdayBoard
   let revision: UUID
-  nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
+  let active: Bool
+  let warning: String?
+  let height: CGFloat
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.revision == rhs.revision && lhs.active == rhs.active && lhs.warning == rhs.warning
+      && lhs.height == rhs.height
+  }
   var body: some View {
-    let a = Instrument.headerHeight * 352
-    let b = board.panel.pixels.count - YesterdayBoard.footerHeight * 352
-    let image = Instrument.bitmap(Array(board.panel.pixels[a..<b]), width: 352)
-    let height = CGFloat((b - a) / 352) * 1.5
-    return ZStack(alignment: .topLeading) {
-      Image(decorative: image, scale: 2).interpolation(.none)
-        .accessibilityLabel(board.words.joined(separator: "，"))
-      BoardOverlay(board: board, height: height).id(revision)
+    let rows = board.panel.pixels.count / Instrument.width - YesterdayBoard.footerHeight
+    func image(_ range: Range<Int>) -> Image {
+      let cells = board.panel.pixels[(range.lowerBound * Instrument.width)..<(range.upperBound * Instrument.width)]
+      return Image(decorative: Instrument.bitmap(Array(cells), width: Instrument.width), scale: 2)
+        .interpolation(.none)
     }
+    let railHeight = CGFloat(64 - Instrument.headerHeight) * 1.5
+    return BoardViewport(
+      board: board, rail: image(Instrument.headerHeight..<64), chart: image(64..<rows),
+      contentHeight: CGFloat(rows - 64) * 1.5, viewport: max(1, height - railHeight),
+      active: active, warning: warning)
+      .accessibilityElement(children: .contain).accessibilityLabel(board.words.joined(separator: "，"))
   }
 }
 
-private struct ReviewRequest: Equatable {
+private struct ReviewScope: Equatable {
   let device: String?
+  let connected: Bool
+  let link: Date?
   let window: ReviewWindow
   let generation: UUID
-  let transferring: Bool
   let maintaining: Bool
+}
+
+private struct ReviewRequest: Equatable {
+  let scope: ReviewScope
+  let active: Bool
+  let transferring: Bool
   let extra: [Int]
+}
+
+private struct ReviewSnapshot {
+  let scope: ReviewScope
+  let board: YesterdayBoard?
+  let warning: String?
+  let revision = UUID()
+}
+
+@MainActor private struct BandAlarmControls: View {
+  @ObservedObject var band: WatchBluetooth
+  @State private var editing = false
+  @State private var original: BandAlarm?
+  @State private var deleting: BandAlarm?
+  @State private var hour = 7
+  @State private var minute = 0
+  @State private var smart = false
+
+  private var minutes: Int { hour * 60 + minute }
+  private var busy: Bool { band.alarmBusy || band.isTransferringFiles || !band.isConnected }
+  private func canChange(_ alarm: BandAlarm) -> Bool {
+    !busy && band.alarmsLoaded && alarm.editable && band.bandAlarms.contains(alarm)
+  }
+  private var canSave: Bool {
+    guard !busy, band.alarmsLoaded else { return false }
+    guard let original else { return true }
+    return canChange(original) && (minutes != original.minutes || smart != original.smart)
+  }
+
+  private func clock(_ value: Int) -> String {
+    String(format: "%02d:%02d", value / 60, value % 60)
+  }
+
+  private func edit(_ alarm: BandAlarm?) {
+    original = alarm
+    let value = alarm?.minutes ?? 7 * 60
+    hour = value / 60
+    minute = value % 60
+    smart = alarm?.smart ?? false
+    editing = true
+  }
+
+  private func row(_ alarm: BandAlarm) -> some View {
+    HStack(spacing: 8) {
+      Text(clock(alarm.minutes)).font(.system(size: 16, weight: .semibold, design: .monospaced))
+      Toggle(alarm.enabled ? "已启用" : "已关闭", isOn: Binding(
+        get: { alarm.enabled },
+        set: { enabled in
+          guard canChange(alarm), enabled != alarm.enabled else { return }
+          band.setAlarmEnabled(alarm, enabled: enabled)
+        }))
+        .toggleStyle(.switch).fixedSize().disabled(!canChange(alarm))
+        .foregroundStyle(alarm.enabled ? Color.mint : Color.secondary)
+        .accessibilityLabel(clock(alarm.minutes) + " 闹钟")
+        .help("切换后立即在手环上生效")
+      Text(alarm.repeatLabel).lineLimit(1).help(alarm.repeatLabel)
+      Spacer(minLength: 0)
+      Text(alarm.smart ? "智能唤醒开" : "智能唤醒关")
+        .foregroundStyle(alarm.smart ? Color.mint : Color.secondary).fixedSize()
+      if alarm.editable {
+        Button("修改") { edit(alarm) }
+          .accessibilityLabel("修改 " + clock(alarm.minutes) + " 的闹钟")
+        Button("删除") { deleting = alarm }
+          .accessibilityLabel("删除 " + clock(alarm.minutes) + " 的闹钟")
+      } else {
+        Text("只读").foregroundStyle(.secondary).frame(width: 46)
+      }
+    }
+    .font(.system(size: 13))
+  }
+
+  private func timePicker(_ label: String, _ value: Binding<Int>, count: Int) -> some View {
+    Picker(label, selection: value) {
+      ForEach(0..<count, id: \.self) { i in
+        Text(String(format: "%02d", i)).tag(i)
+      }
+    }.labelsHidden().pickerStyle(.menu).frame(width: 58).accessibilityLabel(label)
+  }
+
+  private var editor: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      HStack {
+        Text(original.map { "修改 " + clock($0.minutes) + " 闹钟" } ?? "单次闹钟 · " + clock(minutes))
+          .foregroundStyle(.mint)
+        Spacer()
+        Text(original == nil ? "点「保存」创建闹钟，手环立即生效" : "保存后立即在手环上生效")
+          .font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      HStack(spacing: 6) {
+        timePicker("小时", $hour, count: 24)
+        Text(":")
+        timePicker("分钟", $minute, count: 60)
+        Toggle("智能唤醒", isOn: $smart).toggleStyle(.checkbox).padding(.leading, 8)
+          .help("手环可在预定时间前 30 分钟内根据睡眠状态提前唤醒你")
+        Spacer(minLength: 0)
+        Button("取消") { editing = false }
+        Button("保存") {
+          guard editing, canSave else { return }
+          editing = false
+          band.saveBandAlarm(original, minutes: minutes, smart: smart)
+        }.buttonStyle(.borderedProminent).disabled(!canSave)
+      }.font(.system(size: 13))
+      if smart {
+        Text("智能唤醒时段 " + clock((minutes + 1440 - 30) % 1440) + " 至 " + clock(minutes))
+          .font(.system(size: 12)).monospacedDigit().foregroundStyle(.mint)
+      }
+    }
+  }
+
+  private func confirmDeletion(_ alarm: BandAlarm) -> some View {
+    VStack(alignment: .leading, spacing: 7) {
+      Text("从手环删除 " + clock(alarm.minutes) + " 的闹钟？删除后无法撤销。")
+        .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+      HStack {
+        Button("确认删除", role: .destructive) {
+          guard deleting == alarm, canChange(alarm) else { return }
+          deleting = nil
+          band.deleteBandAlarm(alarm)
+        }.disabled(!canChange(alarm))
+        Button("取消") { deleting = nil }
+      }
+    }.frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if let deleting, band.alarmsLoaded {
+        confirmDeletion(deleting)
+      } else if editing && band.alarmsLoaded {
+        editor
+      } else {
+        HStack(spacing: 9) {
+          Text("手环闹钟").foregroundStyle(.mint)
+          Button("读取") { band.readBandAlarms() }
+          if band.alarmsLoaded {
+            Button("添加单次闹钟") { edit(nil) }
+          }
+          Spacer(minLength: 0)
+          if band.alarmBusy { ProgressView().controlSize(.small) }
+        }
+        .disabled(busy)
+        if !band.alarmMessage.isEmpty {
+          Text(band.alarmMessage).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+        }
+        if band.alarmsLoaded {
+          ForEach(band.bandAlarms) { alarm in row(alarm).disabled(busy) }
+        }
+      }
+    }
+    .controlSize(.small)
+    .padding(.vertical, 7).padding(.horizontal, 10)
+    .background(Color.mint.opacity(0.055))
+    .overlay(Rectangle().stroke(Color.mint.opacity(0.23)))
+    .onChange(of: band.alarmsLoaded) { _, loaded in
+      if !loaded { original = nil; deleting = nil; editing = false }
+    }
+  }
 }
 
 @MainActor struct CRTPanel: View {
@@ -183,16 +507,18 @@ private struct ReviewRequest: Equatable {
   let onDismiss: () -> Void
   let onSize: (CGSize) -> Void
   @State private var tab: Int
-  @State private var hoveringKey = false
+  @State private var hoveringKey: Int?
+  @StateObject private var inquiry = GarmeanAnalysis()
+  @State private var draft = ""
+  @State private var sentQuestion = ""
+  @FocusState private var writingQuestion: Bool
   @State private var disconnected = false
   @State private var mode = InstrumentDemo.resting
   @State private var step = StepFeedback()
   @State private var demoStep: Date?
   @State private var yesterday = false
-  @State private var projection: YesterdayBoard?
-  @State private var loaded: ReviewRequest?
-  @State private var reviewRevision = UUID()
-  @State private var message: String?
+  @State private var snapshot: ReviewSnapshot?
+  @State private var demoRevision = UUID()
   @State private var now = Date()
   @GestureState private var sliding: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -211,32 +537,36 @@ private struct ReviewRequest: Equatable {
   private var date: ReviewWindow {
     model.preview ? DayReview.example.window : ReviewWindow(yesterdayOf: now)
   }
-  private var historyKey: ReviewRequest {
-    ReviewRequest(
-      device: band.reviewArchiveID, window: date, generation: model.localHistoryGeneration,
-      transferring: band.isTransferringFiles,
-      maintaining: model.isClearingReadingHistory || model.isMaintainingLocalStorage, extra: extra)
+  private var reviewScope: ReviewScope {
+    ReviewScope(
+      device: model.preview ? nil : band.reviewArchiveID,
+      connected: band.isConnected, link: band.connectedSince,
+      window: ReviewWindow(yesterdayOf: Date()), generation: model.localHistoryGeneration,
+      maintaining: model.isClearingReadingHistory || model.isMaintainingLocalStorage)
   }
-  private var request: ReviewRequest? {
-    guard yesterday, model.menuPresented, !model.preview else { return nil }
-    return historyKey
+  private var request: ReviewRequest {
+    ReviewRequest(
+      scope: reviewScope, active: yesterday && model.menuPresented && !model.preview,
+      transferring: band.isTransferringFiles, extra: extra)
+  }
+  private var projection: YesterdayBoard? {
+    // Gate rendering synchronously, even before the replacement task has started.
+    guard let snapshot, snapshot.scope == reviewScope else { return nil }
+    return snapshot.board
   }
 
-  private func load(_ key: ReviewRequest?) async {
-    projection = nil
-    loaded = nil
-    message = nil
-    guard let key else { return }
-    guard let device = key.device, !key.maintaining else {
-      message = key.maintaining ? "本机记录整理中" : "请先连接手环"
-      loaded = key
-      return
-    }
+  private func load(_ key: ReviewRequest) async {
+    guard !Task.isCancelled, key == request else { return }
+    let scope = key.scope
+    if let snapshot, snapshot.scope != scope { self.snapshot = nil }
+    guard key.active, let device = scope.device, !scope.maintaining else { return }
+    // Keep the completed view while files are still arriving. Re-read at completion.
+    if key.transferring && snapshot?.board != nil { return }
     let root = AppPaths.root
     let stamp = Date()
     let work = Task.detached(priority: .userInitiated) {
       let archive = try ReviewArchive.load(
-        root: root, device: device, now: stamp, zone: key.window.zone, lookback: 57)
+        root: root, device: device, now: stamp, zone: scope.window.zone, lookback: 57)
       try Task.checkCancellation()
       var warning: String?
       if archive.failedFiles > 0 || archive.invalidRows {
@@ -252,11 +582,13 @@ private struct ReviewRequest: Equatable {
       operation: { await work.result }, onCancel: { work.cancel() })
     guard !Task.isCancelled, request == key else { return }
     switch result {
-    case .success(let board): projection = board
-    case .failure: message = "无法打开本机历史"
+    case .success(let board):
+      snapshot = ReviewSnapshot(scope: scope, board: board, warning: nil)
+    case .failure:
+      let old = projection
+      snapshot = ReviewSnapshot(
+        scope: scope, board: old, warning: old == nil ? "无法打开本机历史" : "刷新失败，显示旧记录")
     }
-    loaded = key
-    reviewRevision = UUID()
   }
 
   private func reading(_ k: MetricKind) -> MetricSample? {
@@ -301,19 +633,18 @@ private struct ReviewRequest: Equatable {
       return band.availableMetrics.contains(k) || reading(k) != nil
     }
   }
-  private func buckets(_ i: Int, _ end: Date, _ count: Int = 82) -> [Int: DayReview.Reading] {
+  private func buckets(_ i: Int, _ end: Date) -> [Int: DayReview.Reading] {
     let id = Instrument.ids[i]
     guard let kind = MetricKind(rawValue: id), let device = band.reviewArchiveID else { return [:] }
-    let start = end.addingTimeInterval(-900)
+    let grid = TrendGrid(end)
     var bins = [Int: DayReview.Reading]()
     func add(_ item: DayReview.Reading) {
-      guard item.date >= start, item.date <= end, item.value.isFinite else { return }
-      let col = min(count - 1, Int(item.date.timeIntervalSince(start) * Double(count) / 900))
+      guard item.value.isFinite, let col = grid.column(item.date) else { return }
       if let old = bins[col], !item.supersedes(old) { return }
       bins[col] = item
     }
     if model.watchUnitID == device {
-      for p in model.recoveredSamples(for: kind, from: start, through: end) {
+      for p in model.recoveredSamples(for: kind, from: grid.start, through: end) {
         add(.init(date: p.date, value: p.value, recovered: true))
       }
     }
@@ -331,11 +662,32 @@ private struct ReviewRequest: Equatable {
   }
   private var hasUpdate: Bool { !model.preview && updater.installable }
   private var screenHeight: CGFloat {
-    CGFloat(
-      yesterday ? YesterdayBoard.height(extra: extra) : Instrument.height + (extra.isEmpty ? 0 : 57)
-    ) * 1.5
+    if yesterday {
+      let board = model.preview ? YesterdayBoard.demo : projection
+      let rows = board.map { $0.panel.pixels.count / Instrument.width }
+      return CGFloat(rows ?? YesterdayBoard.height(extra: extra)) * 1.5
+    }
+    return CGFloat(Instrument.height + (extra.isEmpty ? 0 : 57)) * 1.5
   }
-  private var pageHeight: CGFloat { screenHeight - (yesterday ? 91.5 : 109.5) }
+  private var availableHeight: CGFloat { max(460, (NSScreen.main?.visibleFrame.height ?? 850) - 36) }
+  private var drawerHeight: CGFloat {
+    guard tab >= 0 else { return 0 }
+    let extraRoom = availableHeight - screenHeight
+    let expanded = tab == 1 || (tab == 2 && linked && !model.preview)
+    return expanded ? min(236, max(182, extraRoom)) : min(180, max(116, extraRoom))
+  }
+  private var panelHeight: CGFloat {
+    guard yesterday else { return screenHeight }
+    let limit = min(screenHeight, availableHeight - drawerHeight)
+    // End the first screen on a whole row, keeping the next group title with its data.
+    let footer = YesterdayBoard.footerHeight
+    let edge = Int(limit / 1.5) - footer
+    let board = model.preview ? YesterdayBoard.demo : projection
+    let breaks = board?.rowEdges ?? YesterdayBoard.edges(extra: extra.count)
+    guard let stop = breaks.last(where: { $0 <= edge }), edge - stop < 40 else { return limit }
+    return CGFloat(stop + footer) * 1.5
+  }
+  private var pageHeight: CGFloat { panelHeight - (yesterday ? 91.5 : 109.5) }
   private func header() -> some View {
     var grid = Instrument(36)
     grid.header(
@@ -371,18 +723,23 @@ private struct ReviewRequest: Equatable {
       Instrument.labels[$0] + values[$0] + Instrument.units[$0]
     }
     let details =
-      (linked ? "HRV " + variability.number + " ms，" : "手环已断开，") + spoken.joined(separator: "，")
+      (linked ? variability.spoken + "，" : "手环已断开，") + spoken.joined(separator: "，")
     return section(grid).accessibilityLabel(details)
   }
   @ViewBuilder
   private func reviewFace() -> some View {
+    let active = yesterday && model.menuPresented
     if model.preview {
-      BoardFace(board: YesterdayBoard.demo, revision: reviewRevision).equatable()
-    } else if loaded == request, let projection {
-      BoardFace(board: projection, revision: reviewRevision).equatable()
+      BoardFace(board: YesterdayBoard.demo, revision: demoRevision, active: active, warning: nil, height: pageHeight)
+        .equatable()
+    } else if let snapshot, let projection {
+      BoardFace(board: projection, revision: snapshot.revision, active: active, warning: snapshot.warning, height: pageHeight)
+        .equatable()
     } else {
-      let info = loaded == request ? message : "读取中…"
-      let note = info ?? "读取中…"
+      let scope = reviewScope
+      let info = snapshot?.scope == scope ? snapshot?.warning : nil
+      let note = scope.maintaining ? "本机记录整理中" :
+        scope.device == nil ? "请先连接手环" : info ?? "读取中…"
       PanelNotes.render(PanelNotes.rows(note)).image.accessibilityLabel(note).offset(y: 60)
     }
   }
@@ -431,8 +788,39 @@ private struct ReviewRequest: Equatable {
       InstrumentDemo(rawValue: (mode.rawValue + 1) % InstrumentDemo.allCases.count) ?? .resting
     demoStep = linked && mode == .resting && next == .moving ? Date() : nil
     mode = next
+    resetInquiry()
     if tab == 0 { analysis.run(model, mode: next, online: linked) }
   }
+  private func explanation(_ i: Int) -> String {
+    let units = ["次/分", "次/分", "毫秒", "%", "%", "%"]
+    let bounds = Instrument.trendRanges[i]
+    let trend = "最近 15 分钟，每约 11 秒落一个点。图上固定范围 \(bounds.lowerBound)–\(bounds.upperBound)\(units[i])，超出时贴边显示。"
+    guard linked else { return "手环已断开。"+trend }
+    if i == 2 {
+      let detail = model.preview ? "演示数据。" : model.liveVariability(at: Date()).statusText
+      return detail + "\n" + trend
+    }
+    if live(i) == nil, let kind = MetricKind(rawValue: Instrument.ids[i]) {
+      if let reason = model.metricNotes[kind] { return reason + "。"+trend }
+      if let p = model.metrics[kind], p.origin == .watch, let since = band.connectedSince,
+        p.timestamp >= since, now.timeIntervalSince(p.timestamp) > kind.definition.freshness {
+        return "读数已超过 " + String(Int(kind.definition.freshness)) + " 秒，等待新数据。"+trend
+      }
+      return "本次连接暂未收到有效读数。"+trend
+    }
+    return trend
+  }
+  private var metricHelp: some View {
+    ZStack(alignment: .topLeading) {
+      ForEach(0..<6, id: \.self) { i in
+        Color.clear.frame(width: 123, height: 30).contentShape(Rectangle())
+          .help(explanation(i)).accessibilityHidden(true)
+          .offset(x: i < 3 ? 21 : 384, y: CGFloat(126 - Instrument.headerHeight + (i % 3) * 78) * 1.5)
+      }
+      LiveMetricHints(extra: extra, height: pageHeight, active: model.menuPresented && !yesterday)
+    }.frame(width: 528, height: pageHeight, alignment: .topLeading)
+  }
+
   private var todayPane: some View {
     ZStack(alignment: .topLeading) {
       todayFace()
@@ -441,6 +829,7 @@ private struct ReviewRequest: Equatable {
         energy: live(4), stepped: model.preview ? demoStep : step.flashedAt
       )
       .offset(x: 162, y: CGFloat(Instrument.figureY - Instrument.headerHeight) * 1.5)
+      metricHelp
       if hasUpdate { hit("可用更新", 264, 0, 88, 28) { choose(3) } }
       hit("昨日", 0, 0, 76, 28) { changeDay(true) }
       if model.preview { hit("切换静息、活动、缺测和恢复波动", 238, 0, 114, 28) { changeDemo() } }
@@ -471,6 +860,8 @@ private struct ReviewRequest: Equatable {
       return
     }
     if yesterday && i != 2 { return }
+    if i == 0 && inquiry.busy { tab = 1; return }
+    if i == 1 && analysis.busy { tab = 0; return }
     if tab == i {
       tab = -1
       return
@@ -493,13 +884,74 @@ private struct ReviewRequest: Equatable {
     return grid.image.accessibilityLabel("日内青色为直连，黄色为补录，白色为最后一笔")
   }
   private var todayFooter: some View {
-    Button("一键分析") { choose(0) }
-      .buttonStyle(AnalyzeKey(hovering: hoveringKey))
-      .onHover { hoveringKey = $0 }
-      .help(model.preview ? "一键分析 · 演示" : "一键分析 · 发送本机统计摘要，可能由云端模型处理")
-      .accessibilityLabel("一键分析")
-      .padding(.top, CGFloat(Instrument.keyRows.lowerBound) * 1.5)
-      .frame(width: 528, height: 55.5, alignment: .top)
+    HStack(spacing: 9) {
+      ForEach(0..<2, id: \.self) { index in
+        let name = Instrument.actionTitles[index]
+        Button(name) { choose(index) }
+          .buttonStyle(ActionKey(index: index, hovering: hoveringKey == index))
+          .onHover { hovering in
+            if hovering { hoveringKey = index } else if hoveringKey == index { hoveringKey = nil }
+          }
+          .help(model.preview ? name + " · 演示" : index == 0
+            ? "一键分析 · 发送本机统计摘要，可能由云端模型处理" : "输入问题，发送时附上本机手环摘要")
+          .accessibilityLabel(name)
+      }
+    }
+    .padding(.top, CGFloat(Instrument.keyRows.lowerBound) * 1.5)
+    .frame(width: 528, height: 55.5, alignment: .top)
+  }
+  private func resetInquiry() {
+    inquiry.reset()
+    draft = ""
+    sentQuestion = ""
+  }
+  private func ask() {
+    guard tab == 1, !inquiry.busy, !analysis.busy,
+      let question = AnalysisPacket.cleanQuestion(draft) else { return }
+    sentQuestion = question
+    writingQuestion = false
+    inquiry.run(model, mode: mode, online: linked, question: question)
+  }
+  private var inquiryPanel: some View {
+    VStack(alignment: .leading, spacing: 7) {
+      HStack(spacing: 9) {
+        TextField("例如，昨晚的 HRV 和平时比怎么样？", text: $draft)
+          .font(.system(size: 14)).textFieldStyle(.plain)
+          .padding(.horizontal, 10).frame(height: 36)
+          .background(Color.mint.opacity(0.07))
+          .overlay(Rectangle().stroke(Color.mint.opacity(writingQuestion ? 0.85 : 0.4)))
+          .focused($writingQuestion).disabled(inquiry.busy)
+          .accessibilityLabel("询问手环数据")
+          .onSubmit { ask() }
+        if inquiry.busy {
+          Button("取消") { inquiry.cancel(); sentQuestion = ""; writingQuestion = true }
+            .frame(width: 68)
+        } else {
+          Button("发送") { ask() }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            .disabled(AnalysisPacket.cleanQuestion(draft) == nil || analysis.busy)
+        }
+      }.padding(.horizontal, 22)
+      HStack(spacing: 6) {
+        Text(model.preview ? "模拟问答 · 不联网" : "仅发送本次问题和手环摘要给 Codex，可能由云端处理")
+        Spacer()
+        Text("\(draft.count)/200").monospacedDigit()
+          .foregroundStyle(draft.count > 200 ? Color.orange : Color.secondary)
+      }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 22)
+      if inquiry.busy {
+        Text(inquiry.preparing ? "正在整理本机记录…" : "正在根据手环记录回答…")
+          .padding(.horizontal, 22)
+      } else if !inquiry.error.isEmpty {
+        LampReport(text: inquiry.error).equatable()
+      } else if !inquiry.text.isEmpty {
+        LampReport(text: "你问　" + sentQuestion + "\n" + inquiry.text).equatable()
+      } else {
+        Text("可以问心率变化、睡眠或这周的活动。每次提问独立回答。")
+          .font(.system(size: 14)).foregroundStyle(.mint).padding(.horizontal, 22)
+      }
+      Spacer(minLength: 0)
+    }
+    .onAppear { if !inquiry.busy { writingQuestion = true } }
   }
   private var bar: some View {
     var grid = Instrument(25)
@@ -523,6 +975,7 @@ private struct ReviewRequest: Equatable {
           Button {
             disconnected.toggle()
             demoStep = nil
+            resetInquiry()
             analysis.reset()
           } label: {
             PanelNotes.render(PanelNotes.rows(label)).image.contentShape(Rectangle())
@@ -546,6 +999,8 @@ private struct ReviewRequest: Equatable {
         } else {
           LampReport(text: reportText).equatable()
         }
+      } else if tab == 1 {
+        inquiryPanel
       } else if model.preview {
         previewControls
       } else {
@@ -562,6 +1017,9 @@ private struct ReviewRequest: Equatable {
         Text(band.status)
         Spacer()
         if linked {
+          Button(band.isTransferringFiles ? "同步中…" : "同步记录") { model.syncRecentActivity() }
+            .disabled(band.alarmBusy || !band.canSyncFiles || model.hasActiveFileOperations || model.isMaintainingLocalStorage || model.isClearingReadingHistory)
+            .help("通过蓝牙读取手环已保存的运动和监测文件")
           Button("断开") { band.disconnect() }
         } else {
           if band.hasSavedWatch { Button("重连") { band.reconnectSaved() } }
@@ -569,12 +1027,13 @@ private struct ReviewRequest: Equatable {
         }
       }
       if linked {
+        BandAlarmControls(band: band).id(band.connectedSince)
         if let power = band.batteryEstimatedHoursRemaining, battery != nil, power > 0, power < 65535
         {
           Text("剩余续航 " + String(power) + " h").foregroundStyle(.secondary)
         }
         if band.batteryCharging == true { Text("手环正在充电").foregroundStyle(.mint) }
-        if band.isTransferringFiles {
+        if !band.transferStatus.isEmpty {
           Text(band.transferStatus).foregroundStyle(.mint).lineLimit(2)
         }
       } else {
@@ -598,6 +1057,7 @@ private struct ReviewRequest: Equatable {
     }
   }
   private func resetScope() {
+    resetInquiry()
     analysis.reset()
     step = StepFeedback()
     if tab == 0 { tab = -1 }
@@ -610,9 +1070,9 @@ private struct ReviewRequest: Equatable {
     }
   }
   var body: some View {
-    let available = max(460, (NSScreen.main?.visibleFrame.height ?? 850) - 36)
-    let base = screenHeight
-    let space = tab < 0 ? CGFloat(0) : min(180, max(116, available - base))
+    let available = availableHeight
+    let base = panelHeight
+    let space = drawerHeight
     let natural = CGSize(width: 528, height: base + space)
     let scale = min(1, available / natural.height)
     let size = CGSize(
@@ -632,13 +1092,17 @@ private struct ReviewRequest: Equatable {
       onSize(size)
       observeSteps()
     }
+    .onChange(of: tab) { _, selected in if selected != 1 { writingQuestion = false } }
     .onChange(of: size) { _, s in onSize(s) }
     .onChange(of: hasUpdate) { _, available in
       if !available && tab == 3 && !updater.isInstalling { tab = -1 }
     }
     .onChange(of: model.menuPresented) { _, shown in
       now = Date()
-      if !shown { step = StepFeedback() } else { observeSteps() }
+      if !shown { step = StepFeedback(); writingQuestion = false } else {
+        observeSteps()
+        if tab == 1 && !inquiry.busy { writingQuestion = true }
+      }
     }
     .onChange(of: model.metrics[.steps]?.timestamp) { _, _ in observeSteps() }
     .onChange(of: band.reviewArchiveID) { _, _ in resetScope() }

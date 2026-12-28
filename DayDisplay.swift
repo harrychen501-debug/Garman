@@ -91,6 +91,16 @@ extension Instrument {
   // on hover or press, so the caption stays on the instrument grid.
   static let keyColumns = 14..<338
   static let keyRows = 3..<30
+  static let actionColumns = [14..<173, 179..<338]
+  static let actionTitles = ["一键分析", "询问"]
+  static func actionPixels(_ index: Int, state: KeyState) -> [UInt8] {
+    let strip = keyPixels(state)
+    let x = actionColumns[index].lowerBound - keyColumns.lowerBound
+    return (0..<keyRows.count).flatMap { y -> ArraySlice<UInt8> in
+      let a = y * keyColumns.count + x
+      return strip[a..<(a + actionColumns[index].count)]
+    }
+  }
   static func keyPixels(_ state: KeyState) -> [UInt8] {
     var grid = Instrument()
     grid.actions(-1, state: state)
@@ -107,20 +117,20 @@ extension Instrument {
     case .hover: (face, edge, text) = (2, 7, 9)
     case .down: (face, edge, text) = (5, 5, 0)
     }
-    for y in Self.keyRows {
-      let horizontal = y == Self.keyRows.lowerBound || y + 1 == Self.keyRows.upperBound
-      for x in Self.keyColumns {
-        let border =
-          horizontal || x == Self.keyColumns.lowerBound || x + 1 == Self.keyColumns.upperBound
-        dot(x, line + y, border ? edge : face)
+    for (title, columns) in zip(Self.actionTitles, Self.actionColumns) {
+      for y in Self.keyRows {
+        let horizontal = y == Self.keyRows.lowerBound || y + 1 == Self.keyRows.upperBound
+        for x in columns {
+          let border = horizontal || x == columns.lowerBound || x + 1 == columns.upperBound
+          dot(x, line + y, border ? edge : face)
+        }
       }
-    }
-    let title = "一键分析"
-    let tracking = 2
-    let width = Self.width(title, 12) + tracking * (title.count - 1)
-    var x = (Self.width - width) / 2
-    for glyph in title {
-      x = label(String(glyph), x, line + 10, text, 12) + tracking
+      let tracking = 2
+      let width = Self.width(title, 12) + tracking * (title.count - 1)
+      var x = columns.lowerBound + (columns.count - width + 1) / 2
+      for glyph in title {
+        x = label(String(glyph), x, line + 10, text, 12) + tracking
+      }
     }
   }
   mutating func boardKey(at line: Int) {

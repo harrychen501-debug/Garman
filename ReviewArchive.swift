@@ -51,7 +51,8 @@ struct ReviewArchive: Sendable {
     // Long-term comparison only needs the matching local quarter-hour and
     // overnight summaries. Avoid retaining years of second-resolution data.
     if only == nil && lowerBound == nil && stamp < fitnessBoundary
-      && !["sleepScore", "nightHRV", "skinDelta", "sleepNeed", "dayRestingHR"].contains(key)
+      && SleepAssessment.byKey[key] == nil
+      && !["nightHRV", "skinDelta", "sleepNeed", "dayRestingHR"].contains(key)
     {
       if key == "stage" { return }
       let minute: Int

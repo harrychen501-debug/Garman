@@ -51,17 +51,17 @@ struct MetricKind: RawRepresentable, Codable, Hashable, CaseIterable, Identifiab
     static let definitions: [MetricDefinition] = {
         var values: [MetricDefinition] = [
             .init(id: "heartRate", title: "心率", unit: "BPM", symbol: "heart.fill", group: .live, short: "♥", service: 6, characteristic: 0x2501, freshness: 45),
-            .init(id: "bodyBattery", title: "身体电量", unit: "/ 100", symbol: "battery.75percent", group: .live, short: "身体电量", service: 20, characteristic: 0x250D, dailyKey: "bodyBatteryMostRecentValue", freshness: 900),
-            .init(id: "stress", title: "身体压力", unit: "/ 100", symbol: "speedometer", group: .live, short: "压", service: 13, characteristic: 0x2508, freshness: 60),
+            .init(id: "bodyBattery", title: "身体电量", unit: "%", symbol: "battery.75percent", group: .live, short: "身体电量", service: 20, characteristic: 0x250D, dailyKey: "bodyBatteryMostRecentValue", freshness: 900),
+            .init(id: "stress", title: "身体压力", unit: "%", symbol: "speedometer", group: .live, short: "压", service: 13, characteristic: 0x2508, freshness: 60),
             .init(id: "steps", title: "今日步数", unit: "步", symbol: "shoeprints.fill", group: .live, short: "步", service: 7, characteristic: 0x2502, dailyKey: "totalSteps", freshness: 1800),
             .init(id: "calories", title: "今日总热量", unit: "千卡", symbol: "flame.fill", group: .live, short: "热量", service: 8, characteristic: 0x2503, dailyKey: "totalKilocalories"),
             .init(id: "floors", title: "上楼层数", unit: "层", symbol: "stairs", group: .live, short: "楼层", service: 9, characteristic: 0x2504, dailyKey: "floorsAscended"),
             .init(id: "intensityMinutes", title: "今日强度分钟", unit: "分", symbol: "figure.run", group: .live, short: "强度", service: 10, characteristic: 0x2505),
             .init(id: "respiration", title: "呼吸频率", unit: "次/分", symbol: "lungs.fill", group: .live, short: "呼吸", decimals: 1, service: 21, characteristic: 0x250F, dailyKey: "latestRespirationValue", freshness: 120),
             .init(id: "spo2", title: "血氧", unit: "%", symbol: "drop.fill", group: .live, short: "血氧", service: 19, characteristic: 0x250C, dailyKey: "latestSpo2", freshness: 1800),
-            .init(id: "hrv", title: "心搏间期（RR）", unit: "毫秒", symbol: "heart.text.square", group: .live, short: "RR", service: 12, characteristic: 0x2507, freshness: 120),
+            .init(id: "hrv", title: "心跳间隔（RR）", unit: "毫秒", symbol: "heart.text.square", group: .live, short: "RR", service: 12, characteristic: 0x2507, freshness: 120),
             .init(id: "activeTime", title: "活动时长", unit: "分", symbol: "timer", group: .live, short: "活动", service: 26, characteristic: 0x2510, dailyKey: "activeSeconds", scale: 1 / 60),
-            .init(id: "trainingReadiness", title: "训练准备度", unit: "/ 100", symbol: "figure.strengthtraining.traditional", group: .live, short: "准备度", service: 25, characteristic: 0x2511, freshness: 3600),
+            .init(id: "trainingReadiness", title: "训练准备度", unit: "%", symbol: "figure.strengthtraining.traditional", group: .live, short: "准备度", service: 25, characteristic: 0x2511, freshness: 3600),
             .init(id: "pushes", title: "推行次数", unit: "次", symbol: "figure.roll", group: .live, short: "推行", service: 29, characteristic: 0x250E),
             .init(id: "watchBattery", title: "手表电池", unit: "%", symbol: "applewatch", group: .live, short: "表电", freshness: 3600)
         ]
@@ -75,9 +75,9 @@ struct MetricKind: RawRepresentable, Codable, Hashable, CaseIterable, Identifiab
         // profile identifiers are deliberately excluded from the health catalog.
         let fields: [(String, String, String, Double, Int)] = [
             ("restingHeartRate", "静息心率", "BPM", 1, 0), ("minHeartRate", "今日最低心率", "BPM", 1, 0), ("maxHeartRate", "今日最高心率", "BPM", 1, 0),
-            ("averageStressLevel", "今日平均压力", "/ 100", 1, 0), ("maxStressLevel", "今日最高压力", "/ 100", 1, 0),
-            ("bodyBatteryHighestValue", "今日最高身体电量", "/ 100", 1, 0), ("bodyBatteryLowestValue", "今日最低身体电量", "/ 100", 1, 0),
-            ("bodyBatteryChargedValue", "今日身体电量恢复", "点", 1, 0), ("bodyBatteryDrainedValue", "今日身体电量消耗", "点", 1, 0),
+            ("averageStressLevel", "今日平均压力", "%", 1, 0), ("maxStressLevel", "今日最高压力", "%", 1, 0),
+            ("bodyBatteryHighestValue", "今日最高身体电量", "%", 1, 0), ("bodyBatteryLowestValue", "今日最低身体电量", "%", 1, 0),
+            ("bodyBatteryChargedValue", "今日身体电量恢复", "%", 1, 0), ("bodyBatteryDrainedValue", "今日身体电量消耗", "%", 1, 0),
             ("totalDistanceMeters", "今日距离", "公里", 0.001, 2), ("dailyStepGoal", "步数目标", "步", 1, 0),
             ("activeKilocalories", "活动热量", "千卡", 1, 0), ("bmrKilocalories", "静息热量", "千卡", 1, 0), ("netRemainingKilocalories", "剩余热量预算", "千卡", 1, 0),
             ("floorsDescended", "下楼层数", "层", 1, 0), ("userFloorsAscendedGoal", "上楼目标", "层", 1, 0),

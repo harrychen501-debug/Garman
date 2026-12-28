@@ -35,7 +35,7 @@ enum MetricCategory: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .heart: return L10n.text("心率与心搏间期"); case .body: return L10n.text("身体电量与恢复"); case .stress: return L10n.text("压力与休息")
+        case .heart: return L10n.text("心率与心跳间隔"); case .body: return L10n.text("身体电量与恢复"); case .stress: return L10n.text("压力与休息")
         case .movement: return L10n.text("步数与活动"); case .sleep: return L10n.text("睡眠"); case .respiratory: return L10n.text("呼吸与血氧"); case .solar: return L10n.text("太阳能与光照"); case .energy: return L10n.text("热量与能量预算")
         }
     }
