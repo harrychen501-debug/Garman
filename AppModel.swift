@@ -22,6 +22,10 @@ final class AppModel: ObservableObject {
         return queue
     }()
     @Published var metrics: [MetricKind: MetricSample] = [:]
+    @Published var bandHistory=BandRecoveryIndex(device:"",samples:[])
+    var bandReadRevision=UUID()
+    var panelTrail=PanelTrail()
+    var bandReadTask:Task<BandRecoveryIndex,Never>?
     @Published var history: [MetricKind: [MetricSample]] = [:]
     var loadedHistoryDays: Set<String> = []
     var historyReadIssues: [String: [String]] = [:]
@@ -202,7 +206,22 @@ final class AppModel: ObservableObject {
     }
     deinit { startupTask?.cancel(); scheduledHealthRefresh?.cancel(); healthRefreshTask?.cancel() }
 
+    private var beatMeter=LiveHRV()
+    private var bandReadGate=BandReadGate()
+    func liveVariability(at now:Date)->LiveHRV.Display {
+        guard !preview,!isMaintainingLocalStorage,!isClearingReadingHistory,
+              bluetooth.isConnected,let start=bluetooth.connectedSince,
+              let device=bluetooth.bandArchiveID else {return .init()}
+        return beatMeter.display(at:now,device:device,since:start)
+    }
+    func clearIntervals(){beatMeter=LiveHRV()}
     private func configureReceivers() {
+        bluetooth.onInterval = { [weak self] value,date in
+            guard let self,!self.preview,!self.isMaintainingLocalStorage,!self.isClearingReadingHistory,
+                  self.bluetooth.isConnected,let start=self.bluetooth.connectedSince,
+                  let device=self.bluetooth.bandArchiveID else {return}
+            self.beatMeter.observe(value,at:date,device:device,since:start)
+        }
         journal.onEvent = { [weak self] event in Task { @MainActor in
             guard let self else { return }
             switch event {
@@ -213,6 +232,7 @@ final class AppModel: ObservableObject {
         bluetooth.onSample = { [weak self] in self?.receive($0) }
         bluetooth.onUnavailable = { [weak self] kind, text in
             guard let self, self.metrics[kind]?.origin == .watch || self.metrics[kind] == nil else { return }
+            if kind.rawValue=="hrv" {self.beatMeter.invalidate()}
             self.metricNotes[kind] = text
         }
         bluetooth.onLog = { [weak self] in self?.log($0) }
@@ -222,12 +242,19 @@ final class AppModel: ObservableObject {
             self.bluetooth.requestFileSync()
         }
         bluetooth.onDeviceID = { [weak self] value in
-            self?.watchUnitID = value
-            self?.scheduleHealthRefresh()
+            guard let self else {return}
+            if self.watchUnitID != value {
+                self.bandReadTask?.cancel()
+                self.bandHistory=BandRecoveryIndex(device:"",samples:[])
+            }
+            self.watchUnitID = value
+            self.scheduleHealthRefresh()
         }
         bluetooth.onSyncFinished = { [weak self] success in
             guard let self else { return }
             self.manualFileSync = false
+            // Some files may be valid even if a subsequent transfer failed.
+            self.reloadBandArchive()
             if !self.preview && success && self.cloudSyncEnabled && self.autoUpload {
                 Task { await self.uploads.syncNow(force: false) }
             }
@@ -250,11 +277,22 @@ final class AppModel: ObservableObject {
     }
 
     private func startBackgroundWork() {
+        guard !preview else {return}
         uploads.$isSyncing.removeDuplicates().dropFirst().sink { [weak self] syncing in
             if !syncing { self?.scheduleHealthRefresh() }
         }.store(in: &subscriptions)
-        bluetooth.$canSyncFiles.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] ready in
-            guard let self, ready, !self.preview, !self.isMaintainingLocalStorage else { return }
+        bluetooth.$canSyncFiles.combineLatest($watchUnitID,$isMaintainingLocalStorage)
+            .removeDuplicates {a,b in a.0==b.0 && a.1==b.1 && a.2==b.2}
+            .receive(on: RunLoop.main).sink { [weak self] state in
+            guard let self, state.0,!state.2,!self.preview,!self.isClearingReadingHistory,
+                  !self.isMaintainingLocalStorage, self.watchUnitID==state.1,
+                  self.bluetooth.canSyncFiles,self.bluetooth.isConnected else {return}
+            let isBand = self.bluetooth.bandArchiveID != nil
+            if isBand && self.bluetooth.bandArchiveID != self.watchUnitID {return}
+            let readBand=self.bandReadGate.take(device:self.bluetooth.bandArchiveID,
+                confirmed:self.watchUnitID,link:self.bluetooth.connectedSince,
+                ready:self.bluetooth.canSyncFiles,blocked:self.bluetooth.isTransferringFiles)
+            if readBand { self.reloadBandArchive() }
             if self.recentSyncRequested {
                 self.recentSyncRequested = false; self.fileSyncRequested = false; self.manualFileSync = true
                 self.bluetooth.requestRecentActivity()
@@ -265,7 +303,9 @@ final class AppModel: ObservableObject {
                 self.bluetooth.requestFileSync()
                 return
             }
-            guard self.autoSync else { return }
+            // One read-only pull on a ready CIRQA connection. Leave periodic
+            // cloud sync, uploads and device archive flags untouched.
+            guard (readBand || (!isBand && self.autoSync)), !self.bluetooth.isTransferringFiles else { return }
             self.lastAutoSync = Date()
             self.bluetooth.requestFileSync()
         }.store(in: &subscriptions)
@@ -276,7 +316,7 @@ final class AppModel: ObservableObject {
             self?.objectWillChange.send()
         }.store(in: &subscriptions)
         bluetooth.$isConnected.removeDuplicates().sink { [weak self] connected in
-            if !connected { self?.manualFileSync = false }
+            if !connected { self?.manualFileSync = false; self?.clearIntervals() }
         }.store(in: &subscriptions)
         cloud.$region.sink { [weak self] region in self?.bluetooth.updateCloudRegion(region) }.store(in: &subscriptions)
         cloud.$accountGUID.sink { [weak self] guid in
@@ -401,7 +441,11 @@ final class AppModel: ObservableObject {
         metricSyncedAt[sample.kind] = Date()
         metrics[sample.kind] = sample; metricNotes.removeValue(forKey: sample.kind)
         guard !sample.kind.isDeviceStatus else { return }
-        if isClearingReadingHistory { if !preview { journal.append(sample) }; return }
+        if isClearingReadingHistory { if !preview { journal.append(sample, device: bluetooth.bandArchiveID) }; return }
+        if !preview, sample.origin == .watch, sample.timestampIsMeasurement != false,
+           let id=bluetooth.bandArchiveID,let since=bluetooth.connectedSince,sample.timestamp>=since {
+            panelTrail.record(sample.kind.rawValue,value:sample.value,at:sample.timestamp,device:id)
+        }
         var points = history[sample.kind] ?? []; points.append(sample)
         if points.count > 240 { points.removeFirst(points.count - 240) }
         history[sample.kind] = points
@@ -411,7 +455,7 @@ final class AppModel: ObservableObject {
                 source: "Mac 接收的手表读数 · 每分钟最近一次", refreshedAt: Date())
             mergeSeries([sample.kind: incoming], day: sample.timestamp)
         }
-        if !preview { journal.append(sample) }
+        if !preview { journal.append(sample, device: bluetooth.bandArchiveID) }
     }
     func log(_ text: String) {
         events.insert(ActivityLog(message: text), at: 0)
@@ -524,80 +568,12 @@ final class AppModel: ObservableObject {
     func enablePreview() {
         preview = true; cloud.setNetworkEnabled(false); uploads.automaticSyncEnabled = false
         log("已进入演示预览；蓝牙与上传暂停")
-        if previewSetup { floatingEnabled = false; return }
-        for index in 0..<30 {
-            receive(MetricSample(kind: .heartRate, value: 66 + (index % 5), source: "演示", timestamp: Date().addingTimeInterval(Double(index - 30))))
+        floatingEnabled = false
+        for (id, text) in zip(Instrument.ids, Instrument.demo) {
+            guard let kind = MetricKind(rawValue: id), let value = Double(text) else { continue }
+            metrics[kind] = MetricSample(kind: kind, value: value, source: "DEMO")
         }
-        receive(MetricSample(kind: .heartRate, value: 68, source: "演示"))
-        receive(MetricSample(kind: .stress, value: 24, source: "演示"))
-        receive(MetricSample(kind: .steps, value: 6842, source: "演示"))
-        for (id, value) in [("hrv", 880.0), ("watchBattery", 76.0), ("bodyBattery", 68.0), ("respiration", 15.2), ("spo2", 98), ("floors", 8), ("solarIntensity", 12.8), ("sunlightMinutes", 48), ("daily.restingHeartRate", 52), ("daily.sleepingSeconds", 7.5), ("calories", 1840)] {
-            receive(MetricSample(kind: MetricKind(rawValue: id)!, value: value, source: "演示", origin: .cloud))
-        }
-        dashboardMetrics = [.heartRate, .bodyBattery, .stress, .steps, .solarIntensity, .sunlightMinutes, MetricKind(rawValue: "daily.restingHeartRate")!, MetricKind(rawValue: "respiration")!, MetricKind(rawValue: "spo2")!]
-        dashboardMetrics.formUnion([.hrvNight, .hrvWeekly, .hrvStatus, MetricKind(rawValue: "hrv")!])
-        dashboardColumns = 3; cardSize = .regular; fontScale = 1.15
-        let day = Calendar.current.startOfDay(for: Date()), minute = min(1439, Int(Date().timeIntervalSince(day) / 60))
-        for kind in [MetricKind.heartRate, .bodyBattery, .stress, .solarIntensity, MetricKind(rawValue: "respiration")!, MetricKind(rawValue: "spo2")!] {
-            let points = stride(from: 0, through: minute, by: 1).map { offset -> MetricSeriesPoint in
-                let time = Double(offset) / 60
-                let value: Double
-                if kind == .heartRate { value = 62 + 6 * sin(time * 2) + (time > 8 && time < 9 ? 35 : 0) }
-                else if kind == .bodyBattery { value = time < 7 ? 45 + time * 5 : max(20, 80 - (time - 7) * 3) }
-                else if kind == .stress { value = max(0, 18 + 14 * sin(time * 1.6) + (time > 8 && time < 9 ? 25 : 0)) }
-                else if kind.rawValue == "respiration" { value = 15 + sin(time * 2) }
-                else if kind.rawValue == "spo2" { value = 97 + sin(time / 2) }
-                else { value = time < 6 || time > 18 ? 0 : max(0, 52 * sin((time - 6) / 12 * .pi) + 8 * sin(time * 6)) }
-                return MetricSeriesPoint(timestamp: day.addingTimeInterval(Double(offset) * 60), value: value, origin: .cloud)
-            }
-            mergeSeries([kind: MetricDaySeries(kind: kind, day: day, points: points, source: "演示数据", refreshedAt: Date())], day: day)
-        }
-        let stepPoints: [MetricSeriesPoint] = stride(from: 0, through: max(0, minute - 15), by: 15).map { offset -> MetricSeriesPoint in
-            let start = day.addingTimeInterval(Double(offset) * 60)
-            let end = start.addingTimeInterval(900)
-            let increment: Double = offset < 360 ? 0 : max(0.0, 110.0 + 100.0 * sin(Double(offset) / 90.0))
-            return MetricSeriesPoint(timestamp: start, value: increment, end: end, origin: .cloud)
-        }
-        mergeSeries([.steps: MetricDaySeries(kind: .steps, day: day, points: stepPoints, source: "演示数据", refreshedAt: Date())], day: day)
-        let hrvDays = (0..<28).map { offset -> GarminHRVSummary in
-            let date = Calendar.current.date(byAdding: .day, value: offset - 27, to: day)!
-            return GarminHRVSummary(day: date, night: 48 + 9 * sin(Double(offset) * 0.7), weekly: 48 + 3 * sin(Double(offset) * 0.2), high: 75, baselineLow: 40, baselineHigh:  60, status: .balanced)
-        }
-        let hrvPoints = (0..<84).map { index in MetricSeriesPoint(timestamp: day.addingTimeInterval(Double(index) * 300), value: 48 + 15 * sin(Double(index) * 0.3), origin: .cloud) }
-        applyHRV(GarminHRVReport(summaries: hrvDays, nights: [GarminHealthMetrics.calendarDate(day): hrvPoints], refreshedAt: Date()))
-        var summaryReport = DailySummaryReport()
-        for offset in 0..<28 {
-            let date = Calendar.current.date(byAdding: .day, value: offset - 27, to: day)!
-            let wave = sin(Double(offset) * 0.6)
-            let pairs: [(String, Double)] = [
-                ("daily.restingHeartRate", 52 + 3 * wave),
-                ("daily.lastSevenDaysAvgRestingHeartRate", 52 + wave),
-                ("daily.sleepingSeconds", max(5.2, min(9.0, 7.4 + 0.9 * cos(Double(offset) * 0.55)))),
-                ("steps", max(2400, 7600 + 2600 * sin(Double(offset) * 0.75))),
-                ("daily.dailyStepGoal", 8000),
-                ("daily.totalDistanceMeters", max(1.8, 5.8 + 2.1 * sin(Double(offset) * 0.75))),
-                ("calories", 1920 + 260 * wave),
-                ("daily.activeKilocalories", max(180, 420 + 180 * wave)),
-                ("daily.bmrKilocalories", 1540),
-                ("floors", max(2, 8 + 4 * cos(Double(offset) * 0.5))),
-                ("intensityMinutes", max(0, 32 + 24 * sin(Double(offset) * 0.8))),
-                ("daily.moderateIntensityMinutes", max(0, 20 + 14 * sin(Double(offset) * 0.8))),
-                ("daily.vigorousIntensityMinutes", max(0, 6 + 5 * sin(Double(offset) * 0.8))),
-                ("daily.averageStressLevel", max(14, 28 + 9 * cos(Double(offset) * 0.6))),
-                ("daily.bodyBatteryHighestValue", min(100, 82 + 12 * sin(Double(offset) * 0.5))),
-                ("daily.bodyBatteryLowestValue", max(10, 24 + 8 * cos(Double(offset) * 0.5))),
-                ("daily.bodyBatteryChargedValue", max(25, 58 + 14 * sin(Double(offset) * 0.5))),
-                ("daily.bodyBatteryDrainedValue", max(25, 52 + 12 * cos(Double(offset) * 0.45))),
-                ("daily.averageSpo2", min(100, 97 + sin(Double(offset) * 0.4))),
-                ("daily.avgWakingRespirationValue", 15.1 + 0.6 * wave),
-                ("daily.sedentarySeconds", max(4.5, 7.8 + 1.4 * cos(Double(offset) * 0.65)))
-            ]
-            let samples = pairs.compactMap { id, val in
-                MetricKind(rawValue: id).map { MetricSample(kind: $0, value: val, source: "演示", timestamp: date, origin: .cloud, timestampIsMeasurement: false) }
-            }
-            summaryReport.merge(day: date, samples: samples)
-        }
-        dailySummaryReport = summaryReport
+        metrics[.watchBattery] = MetricSample(kind: .watchBattery, value: 84, source: "DEMO")
         healthStatus = "演示预览 · 所有数值均为模拟数据"
     }
 }

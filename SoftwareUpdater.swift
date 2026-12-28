@@ -39,7 +39,7 @@ final class PulseUpdater: ObservableObject {
             try? Data(version.utf8).write(to: marker, options: [.withoutOverwriting])
         }
     }
-    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0" }
+    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.0" }
     var displayVersion: String { currentVersion }
     var parsedRepository: PulseRepository? { PulseRepository(repository) }
     // No launch argument or Info.plist can substitute release metadata or binaries.
@@ -61,10 +61,17 @@ final class PulseUpdater: ObservableObject {
         Bundle.main.bundleURL.lastPathComponent == PulseRepository.appName &&
         parsedRepository.flatMap { release?.asset(repository: $0, architecture: architecture) } != nil
     }
+    private var schedule=PulseUpdateSchedule()
+
+    func networkChanged(_ online:Bool) async {
+        schedule.network(online)
+        if online {await check(automatic:true)}
+    }
     func check(automatic: Bool = false) async {
-        guard !isChecking, !isInstalling, !automatic || (automaticChecks && Date().timeIntervalSince(lastChecked ?? .distantPast) >= 43_200) else { return }
+        guard !isChecking, !isInstalling else {return}
+        if automatic && !schedule.start(at:Date(),lastSuccess:lastChecked,enabled:automaticChecks,busy:false) {return}
         guard let repo = parsedRepository else { status = "仅支持官方 Garmean 发布仓库"; return }
-        isChecking = true; release = nil; status = "正在检查 GitHub 最新版本"
+        isChecking = true; status = "正在检查可用更新"
         defer { isChecking = false }
         do {
             var request = URLRequest(url: repo.latestURL); request.timeoutInterval = 20
@@ -76,16 +83,32 @@ final class PulseUpdater: ObservableObject {
             let (data, response) = try await session.data(for: request)
             guard repo == parsedRepository else { return }
             guard let http = response as? HTTPURLResponse, http.url == repo.latestURL else { throw UpdateError.invalidResponse }
-            lastChecked = Date(); AppPreferences.shared.set(lastChecked, forKey: "lastUpdateCheck")
-            if http.statusCode == 404 { release = nil; status = "仓库尚无正式版本，或仓库不可访问"; return }
-            if [403, 429].contains(http.statusCode) { status = "GitHub 暂时限制请求，请稍后再试"; return }
-            guard http.statusCode == 200, data.count <= 2_000_000 else { throw UpdateError.invalidResponse }
-            let candidate = try JSONDecoder().decode(PulseRelease.self, from: data)
-            guard !candidate.draft, !candidate.prerelease, candidate.version != nil, repo.permitsReleaseURL(candidate.htmlURL, tag: candidate.tagName) else { throw UpdateError.invalidResponse }
-            release = candidate
-            status = available ? "发现新版本 \(candidate.tagName)" : "已是最新版本 \(currentVersion)"
-            if automatic && available && AppPreferences.shared.string(forKey: "skippedUpdateVersion.\(repo.slug)") != candidate.tagName { onConfirmation?() }
-        } catch { status = "检查更新失败：\(error.localizedDescription)" }
+            if [403,429].contains(http.statusCode) {
+                let seconds=http.value(forHTTPHeaderField:"Retry-After").flatMap(TimeInterval.init) ?? 3600
+                schedule.retry(at:Date(),after:seconds)
+                status="稍后自动重试"
+                return
+            }
+            if http.statusCode==404 {
+                release=nil
+                status="暂无正式版本"
+            } else {
+                guard http.statusCode==200, data.count<=2_000_000 else {throw UpdateError.invalidResponse}
+                let candidate=try JSONDecoder().decode(PulseRelease.self,from:data)
+                guard !candidate.draft,!candidate.prerelease,candidate.version != nil,
+                      repo.permitsReleaseURL(candidate.htmlURL,tag:candidate.tagName) else {throw UpdateError.invalidResponse}
+                release=candidate
+                status=available ? "发现新版本 \(candidate.tagName)":"已是最新版本 \(currentVersion)"
+            }
+            lastChecked=Date()
+            AppPreferences.shared.set(lastChecked,forKey:"lastUpdateCheck")
+            schedule.succeeded()
+            // Silent background discovery. Only the in-panel badge changes.
+            // Download and replacement remain exclusive to installConfirmed().
+        } catch {
+            schedule.retry(at:Date(),after:180)
+            status="检查更新失败，稍后重试"
+        }
     }
     func requestUpgrade() { if installable && !isInstalling { onConfirmation?() } }
     func skipVersion() { if let release, let repo = parsedRepository { AppPreferences.shared.set(release.tagName, forKey: "skippedUpdateVersion.\(repo.slug)") } }
@@ -245,7 +268,12 @@ enum PulseUpdatePreparation {
         _ = try command("/usr/bin/lipo", [binary.path, "-verify_arch", architecture])
         let current = try signature(of: target)
         let candidate = try signature(of: app)
-        guard current.team == nil || current.team == candidate.team else { throw UpdateError.identity }
+        #if GARMEAN_OTA_LOCAL_FIXTURE
+        guard current.team == nil && candidate.team == nil else {throw UpdateError.identity}
+        #else
+        guard let team=current.team,team==candidate.team else {throw UpdateError.identity}
+        _ = try command("/usr/sbin/spctl",["--assess","--type","execute",app.path])
+        #endif
         let id = UUID()
         let folder = stageDirectory(for: target, id: id)
         let stage = folder.appendingPathComponent(PulseRepository.appName, isDirectory: true)
@@ -271,18 +299,20 @@ enum PulseUpdatePreparation {
         return (version, numeric, (info["LSMinimumSystemVersion"] as? String).flatMap(PulseVersion.init))
     }
 
-    // For local ad-hoc builds the pinned GitHub release digest is the publisher trust anchor.
-    // Developer ID installations additionally require the same Apple-verified Team ID.
+    // Local ad hoc signatures are supported only by the inert fixture.
+    // Production requires two validated Developer ID signatures and a matching team.
     static func signature(of app: URL) throws -> (hash: String, team: String?) {
         _ = try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
         let lines = try command("/usr/bin/codesign", ["-d", "--verbose=4", app.path]).components(separatedBy: "\n")
         guard lines.contains("Identifier=" + PulseRepository.appID),
               let hash = lines.first(where: { $0.hasPrefix("CDHash=") }).map({ String($0.dropFirst(7)) }),
               hash.count == 40, hash.allSatisfy(\.isHexDigit) else { throw UpdateError.identity }
+        #if GARMEAN_OTA_LOCAL_FIXTURE
         if lines.contains("Signature=adhoc") { return (hash, nil) }
+        #endif
         guard let team = lines.first(where: { $0.hasPrefix("TeamIdentifier=") }).map({ String($0.dropFirst(15)) }),
-              team.range(of: "^[A-Z0-9]{10}$", options: .regularExpression) != nil else { throw UpdateError.identity }
-        _ = try command("/usr/bin/codesign", ["--verify", "--strict", "-R=anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"", app.path])
+              PulseUpdatePolicy.productionSignature(lines, team:team) else { throw UpdateError.identity }
+        _ = try command("/usr/bin/codesign", ["--verify", "--strict", "-R=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\"", app.path])
         return (hash, team)
     }
 

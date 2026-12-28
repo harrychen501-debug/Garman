@@ -43,7 +43,7 @@ private struct Fields {
     func text(_ k: Int) -> String? { strings[k]?.first.flatMap { String(data: $0, encoding: .utf8) } }
 }
 
-struct CIRQAItem: Codable {
+struct CIRQAItem: Codable, Sendable {
     var uid: Data
     var type: String
     var size: Int
@@ -76,7 +76,7 @@ struct CIRQAItem: Codable {
 
 @MainActor
 final class CIRQAFileAccess {
-    enum Phase: String { case caps, sync, flush, settling, list, registering, pull, receiving, closing, done }
+    enum Phase: String { case caps, sync, flush, settling, list, checking, registering, pull, receiving, closing, done }
     private var phase: Phase = .caps
     let sendFrame: (GFDIMessage) -> Void
     let write: (Data) -> Void
@@ -88,7 +88,8 @@ final class CIRQAFileAccess {
     private var expiry = Date()
     private var items = [CIRQAItem]()
     private var queue = [CIRQAItem]()
-    private var seen = Set<Data>()
+    private var positions = [Data:Int]()
+    private var cacheCheck: Task<Void,Never>?
     private var pages = 0, pass = 0
     private var typeMap = [UInt64:String]()
     private var prepared = false, notices = 0, nonFIT = 0
@@ -253,34 +254,88 @@ final class CIRQAFileAccess {
             let dt = try? e.child(2)
             let name = dt?.text(2) ?? dt?.ints[3].flatMap { types[$0] } ?? "Unknown"
             let item = CIRQAItem(uid: uid,type: name,size: Int(clamping: e.ints[3] ?? 0),modified: e.ints[7], format: dt?.ints[1], typeKey: dt?.ints[3], flags: e.ints[4])
-            if seen.insert(uid).inserted {
+            if let i=positions[uid] {
+                let current=items[i]
+                // Three overlapping directory passes and unsolicited notices may
+                // arrive out of order. Keep the greatest device revision. Enrich
+                // an otherwise identical entry if its type was initially unknown.
+                let newer=(item.modified ?? 0) > (current.modified ?? 0)
+                let same=(item.modified ?? 0)==(current.modified ?? 0)
+                let enriched=same && ((current.type=="Unknown" && name != "Unknown") ||
+                                      (!current.eligible && item.eligible && current.size==0))
+                guard (newer || enriched),item.size>0 else {continue}
+                var replacement=item
+                if replacement.type=="Unknown" {replacement.type=current.type}
+                items[i]=replacement
+                guard prepared,phase != .checking else {continue}
+                // The first entry may already be negotiated. Never relabel a
+                // partially received file with the next revision's metadata.
+                let active=(phase == .registering || phase == .pull || phase == .receiving) ? 1:0
+                if let slot=queue.indices.first(where:{$0>=active && queue[$0].uid==uid}) {
+                    if replacement.eligible {queue[slot]=replacement}
+                    else {queue.remove(at:slot)}
+                } else if replacement.eligible {queue.append(replacement)}
+            } else {
+                positions[uid]=items.count
                 items.append(item)
-                if prepared, item.eligible { queue.append(item) }
+                if prepared,phase != .checking,item.eligible {queue.append(item)}
             }
-            else if let i = items.firstIndex(where: { $0.uid == uid }), item.modified != nil { items[i] = item }
         }
     }
-    private func localURL(_ item: CIRQAItem) -> URL {
+
+    private nonisolated static func localURL(_ item: CIRQAItem,root:URL) -> URL {
         root.appendingPathComponent("FIT").appendingPathComponent("\(item.fit ?? 0)-\(item.key)-\(item.size)-\(item.modified ?? 0).fit")
+    }
+    private nonisolated static func auxiliary(_ item: CIRQAItem,root:URL) -> URL {
+        root.appendingPathComponent("Other").appendingPathComponent(localURL(item,root:root).deletingPathExtension().lastPathComponent+".bin")
+    }
+    private nonisolated static func regularFile(_ path:URL,expected:Int)->Bool {
+        guard let info=try? path.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]) else {return false}
+        return info.isRegularFile==true && info.isSymbolicLink != true && info.fileSize==expected
     }
     private func prepare() {
         guard !prepared else { return }
-        prepared = true
-        do { try GarminPrivateFile.write(JSONEncoder().encode(items), to: root.appendingPathComponent("index.json")) }
-        catch { stop("本机文件目录保存失败", false); return }
-        var candidates = items.filter(\.eligible)
-        candidates.sort { a,b in
-            a.priority == b.priority ? (a.modified ?? 0) > (b.modified ?? 0) : a.priority < b.priority
+        prepared=true
+        phase = .checking
+        expiry=Date().addingTimeInterval(120)
+        report("CIRQA · 正在校验本机已有文件")
+        let candidates=items,folder=root
+        // Avoid synchronous I/O and CRC scans on the main (Bluetooth/UI)
+        // actor. Only the actor chooses which files will be requested.
+        cacheCheck=Task { @MainActor [weak self] in
+            let work=Task.detached(priority:.utility) {
+                var fit=Set<String>(),aux=Set<String>()
+                for item in candidates where item.eligible {
+                    if Task.isCancelled {break}
+                    let url=Self.localURL(item,root:folder)
+                    if Self.regularFile(url,expected:item.size),
+                       let data=try? Data(contentsOf:url,options:.mappedIfSafe),
+                       data.count==item.size,Self.valid(data) {
+                        fit.insert(url.lastPathComponent)
+                    } else if item.fit==nil,Self.regularFile(Self.auxiliary(item,root:folder),expected:item.size) {
+                        aux.insert(url.lastPathComponent)
+                    }
+                }
+                return (fit,aux)
+            }
+            let cached=await withTaskCancellationHandler(operation:{await work.value},onCancel:{work.cancel()})
+            guard let self,!Task.isCancelled,self.phase == .checking else {return}
+            self.cacheCheck=nil
+            do {try GarminPrivateFile.write(JSONEncoder().encode(self.items),to:folder.appendingPathComponent("index.json"))}
+            catch {self.stop("本机文件目录保存失败",false);return}
+            // Notices received during the scan are included, and cannot match
+            // an older cached revision with a different size or revision.
+            let pending=self.items.filter(\.eligible).sorted{a,b in
+                a.priority==b.priority ? (a.modified ?? 0)>(b.modified ?? 0):a.priority<b.priority
+            }
+            for item in pending {
+                let name=Self.localURL(item,root:folder).lastPathComponent
+                if cached.0.contains(name) {self.skipped+=1}
+                else if cached.1.contains(name) {self.nonFIT+=1}
+                else {self.queue.append(item)}
+            }
+            self.next()
         }
-        for item in candidates {
-            if let file = try? Data(contentsOf: localURL(item)), file.count == item.size, Self.valid(file) { skipped += 1 }
-            else if let file = try? Data(contentsOf: auxiliary(item)), file.count == item.size { nonFIT += 1 }
-            else { queue.append(item) }
-        }
-        next()
-    }
-    private func auxiliary(_ item: CIRQAItem) -> URL {
-        root.appendingPathComponent("Other").appendingPathComponent(localURL(item).deletingPathExtension().lastPathComponent + ".bin")
     }
     private func next() {
         guard let item = queue.first else {
@@ -355,13 +410,13 @@ final class CIRQAFileAccess {
         if bytes.count == item.size {
             acknowledge()
             if bytes.count >= 12 && !bytes[8..<12].elementsEqual(".FIT".utf8) && item.fit == nil {
-                do { try GarminPrivateFile.write(bytes, to: auxiliary(item)) }
+                do { try GarminPrivateFile.write(bytes, to: Self.auxiliary(item,root:root)) }
                 catch { fail("无法保存附加数据"); return }
                 nonFIT += 1; retries = 0; queue.removeFirst()
                 close(); return
             }
             guard Self.valid(bytes) else { fail("FIT 长度或 CRC 校验失败"); return }
-            do { try GarminPrivateFile.write(bytes, to: localURL(item)) }
+            do { try GarminPrivateFile.write(bytes, to: Self.localURL(item,root:root)) }
             catch { fail("本机写入失败"); return }
             saved += 1; retries = 0; queue.removeFirst()
             close()
@@ -374,17 +429,20 @@ final class CIRQAFileAccess {
             }
         }
     }
-    static func valid(_ d: Data) -> Bool {
-        var start = 0
+    nonisolated static func valid(_ d: Data) -> Bool {
+        var start = d.startIndex
         guard !d.isEmpty else { return false }
-        while start < d.count {
-            guard d.count - start >= 14 else { return false }
+        while start < d.endIndex {
+            guard d.endIndex - start >= 14 else { return false }
             let h = Int(d[start])
             guard h >= 12, h <= 64, d[(start+8)..<(start+12)].elementsEqual(".FIT".utf8) else { return false }
             var count = 0
             for i in 0..<4 { count += Int(d[start+4+i]) << (8*i) }
             let end = start+h+count+2
-            guard end <= d.count, GFDICRC.calculate(d[start..<end]) == 0 else { return false }
+            guard end <= d.endIndex, GFDICRC.calculate(d[start..<end]) == 0 else { return false }
+            if h==14, d[start+12] != 0 || d[start+13] != 0 {
+                guard GFDICRC.calculate(d[start..<(start+14)])==0 else {return false}
+            }
             start = end
         }
         return true
@@ -422,6 +480,7 @@ final class CIRQAFileAccess {
         stop("\(detail)，已保存 \(saved) 份", false)
     }
     func cancel() {
+        cacheCheck?.cancel();cacheCheck=nil
         delayed?.cancel(); delayed = nil; query = nil
         if handle != 0, phase != .closing { management(2,handle) }
         phase = .done; handle = 0

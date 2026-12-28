@@ -22,9 +22,11 @@ struct CIRQAHistoryView: View {
             if loading { Text("正在读取本机记录…").foregroundStyle(.secondary) }
             else if entries.isEmpty { Text(failed ? "无法读取本地记录":"暂无本地记录").foregroundStyle(.secondary) }
             else {
-                ScrollView {
                     LazyVStack(alignment:.leading,spacing:8) {
-                        ForEach(entries) { entry in
+                        if entries.contains(where: { $0.night }) {
+                            Text("夜间恢复 · 按手环记录日期").foregroundStyle(.mint)
+                        }
+                        ForEach(entries.sorted { $0.night && !$1.night }) { entry in
                             VStack(alignment:.leading,spacing:3) {
                                 HStack {
                                     Text(entry.title).bold()
@@ -35,14 +37,13 @@ struct CIRQAHistoryView: View {
                             }
                         }
                     }.padding(.trailing,5)
-                }.frame(height:103)
             }
         } else {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     if !inline {Text("CIRQA 本地记录").font(.title2.bold())}
-                    Text("北京时间 UTC+8  ·  每份文件仅展示最新版本").foregroundStyle(.secondary)
+                    Text("本机时区  ·  每份文件仅展示最新版本").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { revision += 1 } label: { Image(systemName: "arrow.clockwise") }
@@ -102,7 +103,8 @@ struct CIRQAHistoryView: View {
             failed = false
             entries = []
             guard let url = folder else { loading = false; return }
-            let result = await Task.detached(priority: .userInitiated) { try? BandHistoryEntry.load(url) }.value
+            let read=Task.detached(priority:.userInitiated) {try? BandHistoryEntry.load(url)}
+            let result=await withTaskCancellationHandler(operation:{await read.value},onCancel:{read.cancel()})
             guard !Task.isCancelled else { return }
             entries = result ?? []
             failed = result == nil
@@ -111,9 +113,71 @@ struct CIRQAHistoryView: View {
     }
 }
 
+struct BandTimedSample: Sendable {
+    let id: String
+    let date: Date
+    let value: Double
+}
+
+enum BandBackfill {
+    /// Read on a background task. Both endpoints are inclusive, and no sample
+    /// inherits a file's creation, download or modification time.
+    static func load(_ folder: URL, since: Date, through: Date) -> [BandTimedSample] {
+        guard since <= through, let files = try? BandFITFile.latest(in: folder) else { return [] }
+        var unique = [String: [Date: BandTimedSample]]()
+        for file in files {
+            if Task.isCancelled { return [] }
+            // A device can also send a nonnumeric transport type, saved as 0.
+            guard [0, 4, 15, 28, 32, 70].contains(file.type),
+                  let data = try? Data(contentsOf: file.url, options: .mappedIfSafe) else { continue }
+            var reader = BandFITSummary(type: file.type)
+            guard reader.decode(Array(data), during: since...through), reader.type != 5 else { continue }
+            // Later versions win if separate files overlap on a metric/second.
+            for point in reader.timed {
+                unique[point.id, default: [:]][point.date] = point
+            }
+        }
+        return unique.values.flatMap(\.values).sorted {
+            $0.date == $1.date ? $0.id < $1.id : $0.date < $1.date
+        }
+    }
+}
+
+private struct BandFITFile {
+    let url: URL
+    let saved: Date
+    let type: Int
+    let modified: UInt64
+
+    private var order: (UInt64, Date, String) { (modified, saved, url.lastPathComponent) }
+
+    static func latest(in folder: URL) throws -> [Self] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: folder.path) else { return [] }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let urls = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        var latest = [String: Self]()
+        for url in urls where url.pathExtension.lowercased() == "fit" {
+            let parts = url.deletingPathExtension().lastPathComponent.split(separator: "-")
+            guard parts.count == 4, let type = Int(parts[0]), parts[1].count == 32, parts[1].allSatisfy(\.isHexDigit),
+                  let modified = UInt64(parts[3]),
+                  let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true, info.isSymbolicLink != true,
+                  let bytes = info.fileSize, bytes > 0, bytes <= 8 * 1024 * 1024 else { continue }
+            let key = parts[1].lowercased()
+            // CIRQAFileAccess uses type-UUID-size-deviceModified.fit. A copy
+            // restored later can have a newer local mtime than the current file.
+            let item = Self(url: url, saved: info.contentModificationDate ?? .distantPast, type: type, modified: modified)
+            if let old = latest[key], old.order >= item.order { continue }
+            latest[key] = item
+        }
+        return latest.values.sorted { $0.order < $1.order }
+    }
+}
+
 private struct BandHistoryEntry: Identifiable, Sendable {
     var id: String
     var date: Date
+    var night: Bool
     var isRecord: Bool
     var time: String
     var title: String
@@ -121,28 +185,15 @@ private struct BandHistoryEntry: Identifiable, Sendable {
     var details: String
 
     static func load(_ folder: URL) throws -> [Self] {
-        let manager = FileManager.default
-        guard manager.fileExists(atPath: folder.path) else { return [] }
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        let urls = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
-        var latest = [String: (url: URL, saved: Date, type: Int)]()
-        for url in urls where url.pathExtension.lowercased() == "fit" {
-            let parts = url.deletingPathExtension().lastPathComponent.split(separator: "-")
-            guard parts.count == 4, let type = Int(parts[0]), parts[1].count == 32, parts[1].allSatisfy(\.isHexDigit),
-                  let info = try? url.resourceValues(forKeys: keys), info.isRegularFile == true, info.isSymbolicLink != true,
-                  let bytes = info.fileSize, bytes > 0, bytes <= 8 * 1024 * 1024 else { continue }
-            let key = parts[1].lowercased()
-            let saved = info.contentModificationDate ?? .distantPast
-            if let old = latest[key], old.saved >= saved { continue }
-            latest[key] = (url, saved, type)
-        }
+        let latest = try BandFITFile.latest(in: folder)
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "zh_CN")
-        clock.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        clock.timeZone = TimeZone.current
         clock.dateFormat = "yyyy-MM-dd  HH:mm"
         let now = Date()
         var entries = [Self]()
-        for source in latest.values {
+        for source in latest {
+            try Task.checkCancellation()
             var record = BandFITSummary(type: source.type)
             let data = try? Data(contentsOf: source.url, options: .mappedIfSafe)
             let ok = data.map { record.decode(Array($0)) } ?? false
@@ -154,7 +205,7 @@ private struct BandHistoryEntry: Identifiable, Sendable {
             let prefix = timestamp == nil ? "本机保存于 " : ""
             let time = date == .distantPast ? "时间未知" : prefix + clock.string(from: date)
             let isRecord = [4, 9, 10, 14, 15, 20, 28, 32, 44, 49, 68, 70, 72, 73, 79].contains(record.type)
-            entries.append(Self(id: source.url.lastPathComponent, date: date, isRecord: isRecord, time: time,
+            entries.append(Self(id: source.url.lastPathComponent, date: date, night: timestamp != nil && record.hasNight, isRecord: isRecord, time: time,
                                 title: record.title, icon: record.icon,
                                 details: ok ? record.summary : "文件无法完整解析"))
         }
@@ -191,6 +242,113 @@ private struct BandFITSummary {
     private var oxygenRange = SampleRange()
     private var stressRange = SampleRange()
     private var breathRange = SampleRange()
+    private(set) var timed = [BandTimedSample]()
+    var collectReview = false
+    private(set) var recordedSessions = [DayReview.Activity]()
+    private(set) var fitnessSamples=[FitnessSample]()
+    private(set) var recordedNaps = [BandNap]()
+    private var fileNotes=[String]()
+    private var wristRange=SampleRange()
+    private var hrvRange=SampleRange()
+    private var countUndated=0
+    private mutating func reviewFields(_ message:Int,_ row:[Int:Int],at t:Int,zones:[Double?]) {
+        func valid(_ stamp:Int)->Bool {(0x10000000...cutoff).contains(stamp)}
+        func date(_ stamp:Int)->Date {Date(timeIntervalSince1970:Double(stamp)+631065600)}
+        if message==229 {
+            guard let sample=FitnessSample(fields:row,through:cutoff) else {return}
+            if collectReview {fitnessSamples.append(sample)}
+            else if fileNotes.count<12 {
+                let date=ReviewWindow(containing:sample.date).display(sample.date,format:"yyyy-MM-dd HH:mm")
+                fileNotes.append("VO₂ max "+DayReview.number(sample.vo2,decimals:1)+" mL/kg/min · "+sample.source.label+" · "+date)
+            }
+            return
+        }
+        // Nap events declare their own interval, independent of file creation or
+        // the transport timestamp. A later explicit tombstone suppresses the nap.
+        if message==412, let start=row[0],valid(start) {
+            let modified=row[7] ?? row[253] ?? row[2] ?? t
+            let end=row[2].flatMap{valid($0) && $0>start ? date($0):nil}
+            let deleted=row[5]==1
+            guard valid(modified),deleted || end != nil else {return}
+            if collectReview {
+                recordedNaps.append(.init(start:date(start),end:end,updated:date(modified),deleted:deleted,source:row[6]))
+            } else if !deleted && fileNotes.count<12 {fileNotes.append("含小睡事件，按最新修订查看")}
+            return
+        }
+        if !collectReview {
+            guard fileNotes.count<12 else {return}
+            func note(_ name:String,_ value:Double,_ suffix:String="") {
+                fileNotes.append(name+" "+PersonalAnalysis.n(value)+suffix)
+            }
+            switch message {
+            case 18:
+                let facts=BandWorkout(row:row,zones:zones,elapsed:max(0,t-(row[2] ?? t))).facts
+                if !facts.isEmpty {fileNotes.append(facts)}
+            case 211:
+                if let value=row[1] ?? row[0],value>0 && value<=254 {note(row[1]==nil ? "静息心率":"当日静息心率",Double(value)," bpm")}
+            case 346:
+                if let a=row[11]{note("醒来次数",Double(a))}
+                if let q=row[7],q<=100 {note("睡眠质量分",Double(q))}
+                if let r=row[8],r<=100 {note("睡眠恢复分",Double(r))}
+                if let x=row[15],x<=10000 {note("睡眠平均压力",Double(x)/100)}
+                if !valid(t) {countUndated+=1}
+            case 370:
+                if let v=row[0],v>0 {note("HRV 7 d",Double(v)/128," ms")}
+                if let v=row[2],v>0 {note("夜间 HRV 峰值",Double(v)/128," ms")}
+                if let a=row[4],let b=row[5],a>0,b>=a {
+                    fileNotes.append("HRV 基线 "+PersonalAnalysis.n(Double(a)/128)+"–"+PersonalAnalysis.n(Double(b)/128)+" ms")
+                }
+                if let v=row[6],let label=DayReview.hrvStatus(Double(v)) {fileNotes.append("HRV 状态 "+label)}
+            case 398:
+                if let v=row[2] {let delta=Float(bitPattern:UInt32(v));if abs(delta)<20 {note("7日皮温偏差",Double(delta)," °C")}}
+            case 471:
+                if let v=row[0],let label=DayReview.disruption(Double(v)) {fileNotes.append("整夜中断等级 "+label)}
+            default: break
+            }
+            return
+        }
+        guard valid(t) else {return}
+        func keep(_ key:String,_ value:Double) {
+            guard value.isFinite else {return}
+            timed.append(BandTimedSample(id:key,date:date(t),value:value))
+        }
+        func field(_ id:Int,_ key:String,_ factor:Double=1) {
+            if let v=row[id]{keep(key,Double(v)/factor)}
+        }
+        switch message {
+        case 18:
+            guard let start=row[2],valid(start),t>start else {return}
+            let seconds=row[8].flatMap {$0/1000<=t-start+1 ? $0/1000:nil}
+            let details=BandWorkout(row:row,zones:zones,elapsed:t-start)
+            recordedSessions.append(.init(start:date(start),end:date(t),sport:row[5],timerSeconds:seconds,
+                                          metres:row[9].map{Double($0)/100},workout:details))
+        case 55:
+            // 55.3 is a steps subfield only with a matching activity type.
+            // Keep these counters separate from live cumulative daily totals.
+            if let kind=row[5] ?? row[24].map({$0&31}),kind==1 || kind==6 {
+                if let steps=row[3] ?? row[9] {keep(kind==1 ? "runSteps":"walkSteps",Double(steps))}
+            }
+            field(33,"moderateMinutes");field(34,"vigorousMinutes");field(41,"fitPushes")
+        case 211:field(0,"restingHR");field(1,"dayRestingHR")
+        case 275:field(0,"stage")
+        case 304:field(1,"fitSteps")
+        case 346:
+            field(6,"sleepScore");field(7,"sleepQuality");field(8,"sleepRecovery")
+            field(11,"awakenings");field(15,"sleepStress",100)
+        case 370:
+            field(0,"weeklyHRV",128);field(1,"nightHRV",128);field(2,"highHRV",128)
+            field(4,"balancedHRVLow",128);field(5,"balancedHRVHigh",128);field(6,"hrvStatus")
+        case 371:field(0,"hrvPoint",128)
+        case 398:
+            if let bits=row[1] {keep("skinDelta",Double(Float(bitPattern:UInt32(bits))))}
+            if let bits=row[2] {keep("skinWeekDelta",Double(Float(bitPattern:UInt32(bits))))}
+        case 409:field(1,"wristTemp",1000)
+        case 410:field(1,"sleepNeed")
+        case 470:field(0,"disruption")
+        case 471:field(0,"disruptionSeverity")
+        default:break
+        }
+    }
     var type: Int
     init(type: Int) { self.type = type }
     var created: Int?
@@ -207,6 +365,8 @@ private struct BandFITSummary {
     var sleepNeed: Int?
     var usualNeed: Int?
     var hrv: Int?
+    var skinDelta: Float?
+    var hasNight: Bool { sleepScore != nil || sleepNeed != nil || hrv != nil || skinDelta != nil }
     var oxygen: Int?
     var stress: Int?
     var sport: Int?
@@ -246,14 +406,19 @@ private struct BandFITSummary {
         }
         if let sleepScore { parts.append("睡眠评分 \(sleepScore)") }
         if stages > 0 { parts.append("睡眠阶段记录 \(stages) 条") }
-        if let hrv { parts.append("夜间平均 HRV \(String(format: "%.1f", Double(hrv) / 128)) ms") }
+        if let delta=skinDelta { parts.append(String(format:"夜间皮温较基线 %+.2f °C",delta)) }
+        if let hrv { parts.append("夜间 HRV \(String(format: "%.1f", Double(hrv) / 128)) ms") }
+        parts+=fileNotes
+        if countUndated>0 {parts.append("睡眠评估无独立时间，仅在文件内展示")}
+        if let s=wristRange.label("手腕温度",unit:" °C",scale:1000){parts.append(s)}
+        if let s=hrvRange.label("分时 HRV",unit:" ms",scale:128){parts.append(s)}
         if let stepPeak { parts.append("步数计数峰值 \(stepPeak)") }
         if type == 32 {
             let lines = [
                 pulseRange.label("心率", unit: " bpm"),
                 oxygenRange.label("血氧", unit: "%"),
-                breathRange.label("呼吸频率", unit: " 次/分", scale: 100),
-                stressRange.label("压力", unit: " 分")
+                breathRange.label("呼吸频率", unit: " brpm", scale: 100),
+                stressRange.label("压力", unit: " pts")
             ].compactMap { $0 }
             if !lines.isEmpty { parts.append(lines.joined(separator: "\n")) }
             if let heart { parts.append("末次心率 \(heart) bpm") }
@@ -265,13 +430,12 @@ private struct BandFITSummary {
         return parts.isEmpty ? "已读取 \(messages) 条 FIT 消息，暂无可展示的指标" : parts.joined(separator: "  ·  ")
     }
 
-    private mutating func accept(_ message: Int, _ row: [Int: Int]) {
+    private mutating func accept(_ message: Int, _ row: [Int: Int], at t: Int) {
         messages += 1
         if message == 0 {
             type = row[0] ?? type
             if let t = row[4], t >= 0x10000000, t <= cutoff { created = t }
         }
-        let t = (message == 227 ? row[1] : nil) ?? row[253] ?? 0
         if t >= 0x10000000 && t <= cutoff { last = max(last ?? 0, t) }
         switch message {
         case 18: sessions += 1; sport = row[5]; elapsed = row[8]
@@ -283,6 +447,11 @@ private struct BandFITSummary {
         case 275: stages += 1
         case 346: if let score = row[6], score <= 100 { sleepScore = score }
         case 370: if let value = row[1] { hrv = value }
+        case 398:
+            if let bits=row[1] {
+                let delta=Float(bitPattern:UInt32(bits))
+                if delta.isFinite && abs(delta)<20 {skinDelta=delta}
+            }
         case 410:
             if let n = row[1], (1...1440).contains(n) { sleepNeed = n }
             if let n = row[0], (1...1440).contains(n) { usualNeed = n }
@@ -290,26 +459,49 @@ private struct BandFITSummary {
         }
     }
 
-    // Each FIT field can contain a scalar or a packed array of samples.
-    private mutating func sample(_ message: Int, _ field: Int, _ v: Int, at t: Int) {
+    // Array elements contribute to file summaries only. Without a per-element
+    // timestamp they must never become points on a time series.
+    private mutating func sample(_ message: Int, _ field: Int, _ v: Int, at t: Int,
+                                 during window: ClosedRange<Date>? = nil) {
+        let id: String
+        let divisor: Double
         switch (message, field) {
         case (20,3), (55,27), (308,2):
             guard (1...254).contains(v) else { return }
+            id = "heartRate"; divisor = 1
             pulseRange.add(v)
             heartCount += 1
             if t <= cutoff && (t >= heartTime || t == 0) { heart = v; heartTime = t }
         case (269,0), (305,1):
             guard (1...100).contains(v) else { return }
+            id = "spo2"; divisor = 1
             oxygenRange.add(v)
             oxygen = v
         case (227,0), (306,1):
             guard (0...100).contains(v) else { return }
+            id = "stress"; divisor = 1
             stressRange.add(v)
             stress = v
-        case (297,0), (307,1):
-            if (1...25500).contains(v) { breathRange.add(v) }
-        default: break
+        case (297,0), (307,1), (20,108):
+            guard (1...25500).contains(v) else { return }
+            id = "respiration"; divisor = 100
+            breathRange.add(v)
+        case (371,0):
+            if v>0 && v<65535 {hrvRange.add(v)}
+            return
+        case (409,1):
+            if v>0 && v<65535 {wristRange.add(v)}
+            return
+        case (314,1):
+            // FIT HsaBodyBatteryData.level. StressLevel field 3 is undocumented.
+            guard (0...100).contains(v) else { return }
+            id = "bodyBattery"; divisor = 1
+        default: return
         }
+        guard let window, t >= 0x10000000, t <= cutoff else { return }
+        let date = Date(timeIntervalSince1970: Double(t) + 631065600)
+        guard window.contains(date) else { return }
+        timed.append(BandTimedSample(id: id, date: date, value: Double(v) / divisor))
     }
 
     private struct Definition {
@@ -319,7 +511,36 @@ private struct BandFITSummary {
         var developer = 0
     }
 
-    mutating func decode(_ b: [UInt8]) -> Bool {
+    // FIT compressed headers, monitoring short stamps and stress timestamps
+    // use different clocks. Reset all anchors at each concatenated FIT header.
+    private struct Clock {
+        var headerTime: Int?
+        var reference: Int?
+        var monitoring: Int?
+
+        mutating func resolve(_ message: Int, _ row: [Int: Int], compressed: Int?) -> Int {
+            var t = row[253]
+            if let offset = compressed {
+                t = headerTime.map { $0 + ((offset - $0) & 31) }
+            }
+            if let t { headerTime = t }
+            if message == 227 { t = row[1] }
+            if message == 55, t == nil, let base = monitoring ?? reference {
+                if let low = row[26], low < 0xffff {
+                    t = base + ((low - base) & 0xffff)
+                } else if let low = row[25], low < 0xff {
+                    let minutes = base / 60
+                    t = (minutes + ((low - minutes) & 0xff)) * 60
+                }
+            }
+            guard let t, t >= 0x10000000, t < 0xffffffff else { return 0 }
+            reference = t
+            if message == 55 || message == 103 { monitoring = t }
+            return t
+        }
+    }
+
+    mutating func decode(_ b: [UInt8], during window: ClosedRange<Date>? = nil) -> Bool {
         var pos = 0
         func number(_ start: Int, _ length: Int, _ big: Bool) -> Int {
             var n = 0
@@ -331,11 +552,18 @@ private struct BandFITSummary {
             guard (12...64).contains(header), pos+header+2 <= b.count,
                   b[(pos+8)..<(pos+12)].elementsEqual(".FIT".utf8) else { return false }
             let end = pos + header + number(pos+4, 4, false)
-            guard end+2 <= b.count else { return false }
+            // Same per-frame CRC as CIRQAFileAccess.valid, without requiring
+            // its MainActor-isolated Bluetooth session on the reader thread.
+            guard end+2 <= b.count, GFDICRC.calculate(b[pos..<(end+2)]) == 0 else { return false }
+            if header == 14, number(pos+12, 2, false) != 0,
+               GFDICRC.calculate(b[pos..<(pos+14)]) != 0 { return false }
             pos += header
             var defs = [Int:Definition]()
-            var timestamp: Int?
+            var clock = Clock()
+            var row=[Int:Int]()
+            var zones=[Double?]()
             while pos < end {
+                if messages & 1023 == 0 && Task.isCancelled {return false}
                 let h = Int(b[pos]); pos += 1
                 let compressed = h & 128 != 0
                 let local = compressed ? (h >> 5) & 3 : h & 15
@@ -359,11 +587,17 @@ private struct BandFITSummary {
                     continue
                 }
                 guard let def = defs[local] else { return false }
-                var row = [Int:Int]()
+                row.removeAll(keepingCapacity:true)
+                zones.removeAll(keepingCapacity:true)
                 for f in def.fields {
                     guard pos + f.length <= end else { return false }
                     defer { pos += f.length }
                     let width: Int
+                    // FIT 398.1 is float32; retain its bits, including negative offsets.
+                    if def.message==398 && (f.id==1 || f.id==2) {
+                        if f.base==8 && f.length==4 {row[f.id]=number(pos,4,def.big)}
+                        continue
+                    }
                     switch f.base {
                     case 0,1,2,10,13: width = 1
                     case 3,4,11: width = 2
@@ -375,6 +609,10 @@ private struct BandFITSummary {
                     let limit = (1 << (8 * width - (signed ? 1 : 0))) - 1
                     for offset in stride(from: 0, to: f.length, by: width) {
                         let value = number(pos + offset, width, def.big)
+                        if def.message==18 && f.id==65 && f.base==6 {
+                            zones.append(value<limit ? Double(value)/1000:nil)
+                            continue
+                        }
                         guard (10...12).contains(f.base) ? value > 0 : value < limit else { continue }
                         if f.length == width { row[f.id] = value }
                         else { sample(def.message, f.id, value, at: row[253] ?? 0) }
@@ -382,13 +620,43 @@ private struct BandFITSummary {
                 }
                 pos += def.developer
                 guard pos <= end else { return false }
-                if compressed, let t = timestamp { row[253] = t + (((h & 31) - t) & 31) }
-                if let t = row[253] { timestamp = t }
-                for (field, value) in row { sample(def.message, field, value, at: row[253] ?? 0) }
-                accept(def.message, row)
+                let t = clock.resolve(def.message, row, compressed: compressed ? h & 31 : nil)
+                // A Pulse Ox off-wrist status is not an oxygen observation.
+                if def.message != 269 || row[2] != 0 {
+                    for (field, value) in row { sample(def.message, field, value, at: t, during: window) }
+                }
+                if window==nil || collectReview {reviewFields(def.message,row,at:t,zones:zones)}
+                accept(def.message, row, at: t)
             }
             pos = end + 2
         }
         return messages > 0
+    }
+}
+
+extension ReviewArchive {
+    // The original FIT decoder also validates all frames and header CRCs.
+    // Consume a file only after the entire file was accepted.
+    mutating func readFIT(_ directory:URL) throws {
+        let start=only?.start ?? lowerBound ?? .distantPast, end=only?.end ?? now
+        for file in try BandFITFile.latest(in:directory) {
+            try Task.checkCancellation()
+            guard [0,4,15,20,28,32,44,49,68,70,72,73,79,82].contains(file.type) else {continue}
+            var reader=BandFITSummary(type:file.type)
+            reader.collectReview=true
+            guard let data=try? Data(contentsOf:file.url,options:.mappedIfSafe),
+                  reader.decode(Array(data),during:start...end) else {failedFiles+=1;continue}
+            guard reader.type != 5 else {continue}
+            if file.type==72 || reader.type==72 {
+                for sample in reader.fitnessSamples {add(sample)}
+                continue
+            }
+            for item in reader.timed {
+                add(item.id,at:item.date,value:item.value,recovered:true)
+            }
+            for sample in reader.fitnessSamples {add(sample)}
+            for session in reader.recordedSessions {add(session)}
+            for nap in reader.recordedNaps {add(nap)}
+        }
     }
 }

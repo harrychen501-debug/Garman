@@ -69,7 +69,7 @@ final class TelemetryJournal {
     private let queue = DispatchQueue(label: "cn.wristbeam.telemetry", qos: .utility)
     private let directory: URL
     private let write: (Data, URL) throws -> Void
-    private var lastSaved: [MetricKind: Date] = [:]
+    private var lastSaved: [String: Date] = [:]
     private var pending: [(MetricSample, Data)] = []
     private var attempts = 0
     private var scheduled = false
@@ -88,18 +88,19 @@ final class TelemetryJournal {
             catch { try? handle.truncate(atOffset: offset); throw error }
         }
     }
-    func append(_ sample: MetricSample) {
+    func append(_ sample: MetricSample, device: String? = nil) {
         // Latest MCP values live in AppModel.metrics. Cloud history has its own
         // account-scoped caches; the local journal reader consumes watch rows only.
         guard sample.origin == .watch, !sample.kind.isDeviceStatus, sample.value.isFinite else { return }
         queue.async { [self] in
-            if let previous = lastSaved[sample.kind], sample.timestamp.timeIntervalSince(previous) < 1 { return }
+            let identity = (device ?? "") + "|" + sample.kind.rawValue
+            if let previous = lastSaved[identity], sample.timestamp.timeIntervalSince(previous) < 1 { return }
             let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-            let record = JournalRecord(kind: sample.kind.rawValue, value: sample.value, timestamp: sample.timestamp)
+            let record = JournalRecord(kind: sample.kind.rawValue, value: sample.value, timestamp: sample.timestamp, device: device, timestampIsMeasurement:sample.timestampIsMeasurement)
             guard var bytes = try? encoder.encode(record) else { onEvent?(.failed(pending.count + 1)); return }
             bytes.append(0x0A)
             guard pending.count < 4096 else { dropped += 1; onEvent?(.failed(pending.count + dropped)); return }
-            lastSaved[sample.kind] = sample.timestamp
+            lastSaved[identity] = sample.timestamp
             pending.append((sample, bytes))
             if attempts < 3 && !scheduled { flush() }
         }
@@ -108,6 +109,8 @@ final class TelemetryJournal {
         let kind: String
         let value: Double
         let timestamp: Date
+        let device: String?
+        let timestampIsMeasurement: Bool?
         let origin = "watch"
     }
     func retry() { queue.async { [self] in attempts = 0; if !scheduled { flush() } } }

@@ -1,10 +1,35 @@
 import AppKit
 import SwiftUI
 import Combine
+import Network
 
 @main
 enum GarminPulseMain {
     @MainActor static func main() {
+        // Check the signed bundle before AppModel, user defaults, BLE, OTA, or
+        // any archive paths are initialized. Only packaged demo data is used.
+        if CommandLine.arguments.contains("--verify-instrument") {
+            guard let prompt=try? AnalysisPacket.loadInstructions(),prompt.contains("第二人称"),
+                  let root=Bundle.main.resourceURL else {fputs("Instrument resources missing\n",stderr);exit(1)}
+            for n in [8,10,12] {
+                guard let data=try? Data(contentsOf:root.appendingPathComponent("lamps\(n).bin")),
+                      data.count>=35000,data.count%35==0,
+                      let table=LampFont.tables[n],table[48] != nil,table[0x5fc3] != nil else {
+                    fputs("Invalid lamp font\n",stderr);exit(1)
+                }
+            }
+            let demo=InstrumentDemo.resting
+            let evidence=demo.evidence(connected:true,instructions:prompt)
+            let board=YesterdayBoard.demo
+            let grid=board.panel
+            guard grid.pixels.count==352*YesterdayBoard.baseHeight,grid.pixels.contains(7),
+                  ScanBody.render(0) != ScanBody.render(.pi/2),
+                  evidence.hasEvidence,evidence.summary.contains("当前72"),!board.spots.isEmpty else {
+                fputs("Instrument self-test failed\n",stderr);exit(1)
+            }
+            print("PASS packaged lamp fonts, geometry, demo, trends and prompt")
+            return
+        }
         if CommandLine.arguments.contains("--verify-localization") {
             guard L10n.verifyPackagedResources() else { fputs("Packaged localization failed\n", stderr); exit(1) }
             print("PASS packaged English, Chinese, system language and repeated switching")
@@ -22,7 +47,7 @@ enum GarminPulseMain {
         let app = NSApplication.shared
         let delegate = PulseAppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(PulseRuntime.isPreview ? .regular : .accessory)
+        app.setActivationPolicy(.accessory)
         withExtendedLifetime(delegate) { app.run() }
     }
 }
@@ -32,8 +57,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     let model = AppModel()
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var initialPresentationPending = false
     private var lastMenuPresentation: MenuBarPresentation?
     private var subscriptions: Set<AnyCancellable> = []
+    private var connectivity:NWPathMonitor?
     private var controlObserver: NSObjectProtocol?
     private var menuAppearanceObserver: NSObjectProtocol?
 
@@ -72,6 +99,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem?.button {
             button.target = self; button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         }
         // Child views observe their own models. The native shell coalesces only
@@ -95,7 +123,8 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         let firstLaunch = !defaults.bool(forKey: "didWelcomeVitals")
         let firstPairing = !model.bluetooth.hasSavedWatch && !defaults.bool(forKey: "didWelcomePairing")
         if model.preview || firstLaunch || firstPairing {
-            DispatchQueue.main.async { [weak self] in self?.showPopover() }
+            initialPresentationPending = true
+            scheduleInitialPresentation()
         }
         if !model.preview {
             if model.bluetooth.hasSavedWatch {
@@ -105,12 +134,27 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wokeUp), name: NSWorkspace.didWakeNotification, object: nil)
         if !model.preview && !PulseRuntime.isDevelopmentBuild {
-            Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                await self?.model.updater.check(automatic: true)
+            let monitor=NWPathMonitor()
+            connectivity=monitor
+            monitor.pathUpdateHandler={ [weak self] path in
+                let online=path.status == .satisfied
+                Task { @MainActor [weak self] in
+                    await self?.model.updater.networkChanged(online)
+                }
             }
-            Timer.publish(every: 3600, on: .main, in: .common).autoconnect().sink { [weak self] _ in Task { await self?.model.updater.check(automatic: true) } }.store(in: &subscriptions)
+            monitor.start(queue:DispatchQueue(label:"Garmean.Connectivity",qos:.utility))
+            // A local timer recovers a failed or coalesced check and handles
+            // always-connected Macs. The check policy gates network traffic.
+            Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+                .sink { [weak self] _ in
+                    Task { @MainActor [weak self] in await self?.model.updater.check(automatic:true) }
+                }.store(in: &subscriptions)
         }
+    }
+
+    func applicationWillTerminate(_ notification:Notification) {
+        connectivity?.cancel()
+        connectivity=nil
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -120,6 +164,11 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
 
     private func refreshStatusItem() {
         guard let button = statusItem?.button else { return }
+        if model.preview {
+            button.title = "Garmean · DEMO"
+            button.toolTip = "模拟数据 · 右键退出"
+            return
+        }
         let selected = model.menuVisibleMetrics
         let presentation = MenuBarPresentation(readings: selected.prefix(5).map { .init(kind: $0, value: model.display($0)) },
             additionalCount: max(0, selected.count - 5), accessibilityText: model.menuAccessibilityText,
@@ -175,21 +224,45 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     @objc private func togglePopover(_ sender: Any?) {
+        initialPresentationPending = false
+        if NSApp.currentEvent?.type == .rightMouseUp, let button=statusItem?.button {
+            popover?.performClose(nil)
+            let menu=NSMenu()
+            let quit=menu.addItem(withTitle:"退出 Garmean",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+            quit.target=NSApp
+            menu.popUp(positioning:nil,at:NSPoint(x:0,y:0),in:button)
+            return
+        }
         if let popover, popover.isShown { popover.performClose(sender) }
         else { showPopover() }
     }
 
+    // AppKit can attach the status button several run-loop turns after launch.
+    // Stop immediately once the user interacts or a presentation succeeds.
+    private func scheduleInitialPresentation(attempts: Int = 20) {
+        guard attempts > 0 else { initialPresentationPending = false; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.initialPresentationPending else { return }
+            self.showPopover()
+            if self.initialPresentationPending {
+                self.scheduleInitialPresentation(attempts: attempts - 1)
+            }
+        }
+    }
+
     private func showPopover() {
-        guard let button = statusItem?.button, button.window != nil else { return }
+        guard let button = statusItem?.button, button.window != nil, !button.bounds.isEmpty else { return }
         let popover = makeMenuPopover()
         guard !popover.isShown else { return }
         resizeMenuPopover()
         if !NSApp.isActive { NSApp.activate() }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if popover.isShown { initialPresentationPending = false }
         popover.contentViewController?.view.window?.title = "Garmean Menu"
     }
 
     func popoverDidShow(_ notification: Notification) {
+        initialPresentationPending = false
         guard let popover, popover.isShown else { return }
         model.menuPopoverSize = popover.contentSize
         model.menuPresented = true
@@ -211,6 +284,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     func popoverDidClose(_ notification: Notification) {
+        initialPresentationPending = false
         model.menuPresented = false
         model.writeRuntimeState()
     }

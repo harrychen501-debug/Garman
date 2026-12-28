@@ -1,0 +1,228 @@
+import Foundation
+
+/// A local civil day. Using two midnights avoids treating DST days as 24 hours.
+struct ReviewWindow: Equatable, Sendable {
+  let start: Date
+  let end: Date
+  let zone: TimeZone
+  var minutes: Int { Int(end.timeIntervalSince(start) / 60) }
+
+  init(yesterdayOf now: Date, timeZone: TimeZone = .current) {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = timeZone
+    let midnight = calendar.startOfDay(for: now)
+    end = midnight
+    start = calendar.startOfDay(for: calendar.date(byAdding: .day, value: -1, to: midnight)!)
+    zone = timeZone
+  }
+  init(containing date: Date, timeZone: TimeZone = .current) {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = timeZone
+    let interval = cal.dateInterval(of: .day, for: date)!
+    start = interval.start
+    end = interval.end
+    zone = timeZone
+  }
+  func contains(_ stamp: Date) -> Bool { stamp >= start && stamp < end }
+  func display(_ date: Date, format: String) -> String {
+    let clock = DateFormatter()
+    clock.locale = Locale(identifier: "zh_CN")
+    clock.calendar = Calendar(identifier: .gregorian)
+    clock.timeZone = zone
+    clock.dateFormat = format
+    return clock.string(from: date)
+  }
+  func dateLabel(yesterday: Bool) -> String {
+    display(yesterday ? start : end, format: "MM/dd  E")
+  }
+  /// Use elapsed time for columns even when a local hour is repeated.
+  func index(_ date: Date, columns: Int) -> Int? {
+    guard contains(date), columns > 0 else { return nil }
+    return min(
+      columns - 1,
+      Int(date.timeIntervalSince(start) * Double(columns) / end.timeIntervalSince(start)))
+  }
+  func axis(at quarter: Int) -> String {
+    if quarter == 4 { return "24" }
+    let stamp = start.addingTimeInterval(end.timeIntervalSince(start) * Double(quarter) / 4)
+    return display(stamp, format: minutes == 1440 ? "HH" : "HH:mm")
+  }
+}
+
+/// Only the requested band and the selected date feed this projection.
+/// Recovered samples stay local to this struct. They never enter AppModel.metrics.
+struct DayReview: Sendable {
+  struct Reading: Equatable, Sendable {
+    let date: Date
+    let value: Double
+    let recovered: Bool
+    func supersedes(_ old: Reading) -> Bool {
+      if recovered != old.recovered { return !recovered }
+      return date >= old.date
+    }
+  }
+
+  struct Track: Sendable {
+    fileprivate(set) var points = [Int: Reading]()
+    var size: Int { points.count }
+    var fromBand: Int { points.values.lazy.filter { $0.recovered }.count }
+    var mean: Double? {
+      guard !points.isEmpty else { return nil }
+      return points.values.reduce(0.0) { $0 + $1.value } / Double(size)
+    }
+    var bounds: (low: Double, high: Double)? {
+      guard let lo = points.values.map(\.value).min(), let hi = points.values.map(\.value).max()
+      else { return nil }
+      return (lo, hi)
+    }
+    func plot(window: ReviewWindow, columns: Int) -> [Int: Reading] {
+      var bins = [Int: Reading]()
+      for item in points.values {
+        guard let key = window.index(item.date, columns: columns) else { continue }
+        // Direct priority has already been resolved within the minute.
+        if let old = bins[key], old.date > item.date { continue }
+        bins[key] = item
+      }
+      return bins
+    }
+  }
+
+  struct Activity: Sendable {
+    let start: Date
+    let end: Date
+    let sport: Int?
+    let timerSeconds: Int?
+    let metres: Double?
+    var workout = BandWorkout()
+    var name: String {
+      [1: "跑步", 2: "骑行", 5: "游泳", 10: "训练", 11: "步行", 17: "徒步", 21: "电助力骑行"][sport ?? -1] ?? "运动"
+    }
+  }
+
+  let window: ReviewWindow
+  init(window: ReviewWindow) { self.window = window }
+  private(set) var tracks = [String: Track]()
+  private(set) var last = [String: Reading]()
+  private(set) var sleep = [Int: Reading]()
+  private(set) var activities = [Date: Activity]()
+  private var napRevisions = [Date: BandNap]()
+  var naps: [BandNap] {
+    napRevisions.values.filter { !$0.deleted && $0.duration != nil }.sorted { $0.start < $1.start }
+  }
+  var hasData: Bool {
+    !naps.isEmpty || !tracks.isEmpty || !last.isEmpty || !sleep.isEmpty || !activities.isEmpty
+  }
+  private static let ranges: [String: ClosedRange<Double>] = [
+    "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766,
+    "spo2": 1...100, "bodyBattery": 0...100, "stress": 0...100,
+  ]
+  private static let counters: [String: ClosedRange<Double>] = [
+    "steps": 0...999999, "calories": 0...999999, "intensityMinutes": 0...32766,
+    "daily.vigorousIntensityMinutes": 0...1440,
+    "floors": 0...32766, "activeTime": 0...999999, "pushes": 0...999999,
+    "trainingReadiness": 0...100,
+  ]
+  private static let fileTracks: [String: ClosedRange<Double>] = [
+    "hrvPoint": 0.001...512, "wristTemp": 0.001...65.534, "disruption": 0...3,
+    "walkSteps": 0...999999, "runSteps": 0...999999, "fitSteps": 0...999999,
+    "moderateMinutes": 0...1440, "vigorousMinutes": 0...1440, "fitPushes": 0...999999,
+  ]
+  private static let nights: [String: ClosedRange<Double>] = [
+    "sleepScore": 0...100, "nightHRV": 0.00001...512, "skinDelta": (-20)...20,
+    "sleepNeed": 1...1440,
+    "weeklyHRV": 0.001...512, "highHRV": 0.001...512,
+    "balancedHRVLow": 0.001...512, "balancedHRVHigh": 0.001...512, "hrvStatus": 1...4,
+    "restingHR": 1...254, "dayRestingHR": 1...254, "skinWeekDelta": (-20)...20,
+    "disruptionSeverity": 0...3,
+    "sleepQuality": 0...100, "sleepRecovery": 0...100, "awakenings": 0...254,
+    "sleepStress": 0...100,
+  ]
+  mutating func add(_ id: String, at date: Date, value: Double, recovered: Bool) {
+    guard window.contains(date), value.isFinite else { return }
+    let minute = Int(date.timeIntervalSince(window.start) / 60)
+    let point = Reading(date: date, value: value, recovered: recovered)
+    if let range = Self.ranges[id] {
+      guard range.contains(value), !(id == "hrv" && recovered) else { return }
+      if let old = tracks[id]?.points[minute], !point.supersedes(old) { return }
+      tracks[id, default: Track()].points[minute] = point
+    } else if let range = Self.fileTracks[id] {
+      guard recovered, range.contains(value) else { return }
+      if let old = tracks[id]?.points[minute], old.date > date { return }
+      tracks[id, default: Track()].points[minute] = point
+    } else if id == "stage" {
+      // FIT 275.0 = 0 is unmeasurable. Never stretch a stage across a gap.
+      guard recovered, (1...4).contains(value), value.rounded() == value else { return }
+      if let old = sleep[minute], old.date > date { return }
+      sleep[minute] = point
+    } else if (!recovered && Self.counters[id]?.contains(value) == true)
+      || (recovered && Self.nights[id]?.contains(value) == true)
+    {
+      // Last reported cumulative counter, not a sum of successive totals.
+      if !recovered {
+        if let old = tracks[id]?.points[minute], !point.supersedes(old) { return }
+        tracks[id, default: Track()].points[minute] = point
+      }
+      if let old = last[id], old.date > date { return }
+      last[id] = point
+    }
+  }
+  mutating func add(_ nap: BandNap) {
+    guard window.contains(nap.start),
+      nap.deleted || (nap.duration != nil && (nap.end ?? .distantFuture) <= window.end)
+    else { return }
+    if let old = napRevisions[nap.start],
+      old.updated > nap.updated || (old.updated == nap.updated && old.deleted)
+    {
+      return
+    }
+    napRevisions[nap.start] = nap
+  }
+  mutating func add(_ session: Activity) {
+    guard window.contains(session.start), session.end > session.start, session.end <= window.end
+    else { return }
+    activities[session.start] = session
+  }
+  func stageColumns(_ count: Int) -> [Int: Int] {
+    var columns = [Int: Reading]()
+    for point in sleep.values {
+      guard let col = window.index(point.date, columns: count) else { continue }
+      if let old = columns[col], old.date > point.date { continue }
+      columns[col] = point
+    }
+    return columns.mapValues { Int($0.value) }
+  }
+  func activityColumns(_ count: Int) -> Set<Int> {
+    var columns = Set<Int>()
+    for session in activities.values {
+      guard let left = window.index(session.start, columns: count) else { continue }
+      let right = min(
+        count,
+        Int(
+          ceil(
+            session.end.timeIntervalSince(window.start) * Double(count)
+              / window.end.timeIntervalSince(window.start))))
+      if right > left { columns.formUnion(left..<right) }
+    }
+    return columns
+  }
+  func track(_ id: String) -> Track { tracks[id] ?? Track() }
+  static func number(_ v: Double?, decimals: Int = 0, signed: Bool = false) -> String {
+    guard let v, v.isFinite else { return "--" }
+    return String(
+      format: (signed ? "%+." : "%.") + String(decimals) + "f",
+      locale: Locale(identifier: "en_US_POSIX"), v)
+  }
+  static func duration(_ minutes: Int) -> String {
+    if minutes < 60 { return "\(minutes)分" }
+    if minutes % 60 == 0 { return "\(minutes/60)时" }
+    return "\(minutes/60)时\(minutes%60)分"
+  }
+  var activityText: String {
+    guard let item = activities.values.max(by: { $0.start < $1.start }) else { return "无运动记录" }
+    let leading = activities.count > 1 ? "\(activities.count)次 · 最近 " : ""
+    var text = leading + window.display(item.start, format: "HH:mm") + "  " + item.name
+    if let t = item.timerSeconds { text += String(format: "  %d:%02d", t / 60, t % 60) }
+    if let m = item.metres, m > 0 { text += "  " + Self.number(m / 1000, decimals: 2) + " km" }
+    return text
+  }
+}

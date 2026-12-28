@@ -252,7 +252,8 @@ enum LocalStorageMaintenance {
                 if origin == "cloud" || origin == "estimated" { keep = false }
                 else if origin == "watch" {
                     let key = Key(stamp:stamp,value:number.doubleValue)
-                    if previous[kind] == key { keep = false } else { previous[kind] = key }
+                    let identity = (row["device"] as? String ?? "") + "|" + kind
+                    if previous[identity] == key { keep = false } else { previous[identity] = key }
                 }
             }
             if keep { var line = raw; line.append(10); try emit(line); output.update(data:line); bytes += Int64(line.count) }

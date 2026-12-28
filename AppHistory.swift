@@ -163,6 +163,11 @@ import UniformTypeIdentifiers
         guard !hasActiveFileOperations else { throw LocalStorageMaintenance.Failure.busy }
         isMaintainingLocalStorage = true; isClearingReadingHistory = true; uploads.storageMaintenanceActive = true
         localHistoryGeneration = UUID()
+        clearIntervals()
+        bandReadRevision=UUID()
+        bandReadTask?.cancel()
+        bandReadTask=nil
+        bandHistory=BandRecoveryIndex(device:"",samples:[])
         let root = AppPaths.root
         defer {
             isClearingReadingHistory = false; isMaintainingLocalStorage = false; uploads.storageMaintenanceActive = false
@@ -171,6 +176,7 @@ import UniformTypeIdentifiers
         let bytes = try await journal.withExclusiveMutation {
             try MetricSeriesStore.clearingHistory { try mutation(root) }
         }
+        panelTrail = PanelTrail()
         history = [:]; seriesDays = [:]; loadedHistoryDays = []; historyReadIssues = [:]
         pendingChartSaves = [:]; chartSaveRevisions = [:]; lastSeriesRefresh = [:]; seriesNotes = [:]
         // Reset revisions only on success; failure keeps the original store and retry data.

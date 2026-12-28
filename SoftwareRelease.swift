@@ -75,6 +75,39 @@ struct PulseRelease: Decodable {
     }
 }
 
+/// NWPathMonitor can repeat "satisfied" for a Wi-Fi parameter change.
+/// Check on first connectivity and real restorations, not on each callback.
+struct PulseUpdateSchedule: Sendable {
+    private(set) var online=false
+    private(set) var pending=false
+    private var attemptedAt:Date?
+    private var blockedUntil:Date?
+
+    mutating func network(_ connected:Bool) {
+        if !online && connected {pending=true}
+        online=connected
+    }
+    mutating func start(at now:Date, lastSuccess:Date?, enabled:Bool, busy:Bool)->Bool {
+        guard enabled,online,!busy else {return false}
+        if let until=blockedUntil, until>now && until.timeIntervalSince(now)<=3600 {return false}
+        if let previous=attemptedAt {
+            let elapsed=now.timeIntervalSince(previous)
+            if elapsed>=0 && elapsed<60 {return false}
+        }
+        if !pending,let success=lastSuccess {
+            let age=now.timeIntervalSince(success)
+            if age>=0 && age<43_200 {return false}
+        }
+        pending=false;attemptedAt=now
+        return true
+    }
+    mutating func retry(at now:Date, after seconds:TimeInterval) {
+        pending=true
+        blockedUntil=now.addingTimeInterval(min(3600,max(60,seconds)))
+    }
+    mutating func succeeded() {blockedUntil=nil}
+}
+
 enum PulseUpdatePolicy {
     static func permitsRedirect(_ url: URL, originalURL: URL) -> Bool {
         guard url.scheme == "https", url.user == nil, url.password == nil, url.port == nil, url.fragment == nil else { return false }
@@ -86,6 +119,16 @@ enum PulseUpdatePolicy {
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         guard !components.contains(".."), !components.contains("."), !components.dropLast().contains("") else { return false }
         return components.first == Substring(PulseRepository.appName) && components.count > 1
+    }
+    static func productionSignature(_ lines:[String], team:String)->Bool {
+        guard team.range(of:"^[A-Z0-9]{10}$",options:.regularExpression) != nil,
+              lines.contains("TeamIdentifier="+team),
+              let issuer=lines.first(where:{$0.hasPrefix("Authority=")}),
+              issuer.hasPrefix("Authority=Developer ID Application: "),
+              issuer.hasSuffix(" ("+team+")"),
+              lines.contains(where:{$0.hasPrefix("Timestamp=") && !$0.dropFirst(10).isEmpty && !$0.hasSuffix("=none")}),
+              lines.contains(where:{$0.hasPrefix("CodeDirectory ") && $0.contains("flags=") && $0.contains("runtime")}) else {return false}
+        return !lines.contains("Signature=adhoc")
     }
     static func fileDigest(_ url: URL) throws -> String {
         let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }

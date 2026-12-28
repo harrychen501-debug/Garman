@@ -19,12 +19,14 @@ enum GFDIProtocolError: Error, Equatable, LocalizedError {
 
 enum GFDICRC {
     /// Reflected CRC-16/IBM, polynomial 0xA001, initial value 0.
+    private static let table:[UInt16]=(0..<256).map { b in
+        var v=UInt16(b)
+        for _ in 0..<8 {v=(v & 1 != 0) ? (v >> 1) ^ 0xA001:v >> 1}
+        return v
+    }
     static func calculate<S: Sequence>(_ bytes: S, initial: UInt16 = 0) -> UInt16 where S.Element == UInt8 {
-        var crc = initial
-        for byte in bytes {
-            crc ^= UInt16(byte)
-            for _ in 0..<8 { crc = (crc & 1 != 0) ? (crc >> 1) ^ 0xA001 : crc >> 1 }
-        }
+        var crc=initial
+        for byte in bytes {crc=(crc >> 8) ^ table[Int(UInt8(truncatingIfNeeded:crc) ^ byte)]}
         return crc
     }
 }

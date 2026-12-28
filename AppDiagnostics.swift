@@ -31,6 +31,8 @@ private enum RuntimeStateWriter {
             "bluetoothSessionActivated": bluetooth.sessionActivated,
             "connectsOnLaunch": bluetooth.connectsOnLaunch,
             "automaticFileSync": autoSync,
+            "bandReadOnReconnect": bluetooth.bandArchiveID != nil,
+            "archiveSamplesInScope": bandHistory.counts,
             "watchConnectionStatus": bluetooth.status,
             "fileChannelReady": bluetooth.canSyncFiles,
             "developerRunning": developer.running,

@@ -65,6 +65,20 @@ final class WatchBluetooth: NSObject, ObservableObject {
     @Published private(set) var registeredMetrics: Set<MetricKind> = []
     @Published private(set) var batteryCharging: Bool?
     @Published private(set) var batteryEstimatedHoursRemaining: UInt32?
+    private(set) var connectedSince:Date?
+    // The last confirmed peripheral/unit pair keeps yesterday readable offline.
+    // A new connection must identify itself before reading any previous archive.
+    var reviewArchiveID:String? {
+        if isConnected {return bandArchiveID}
+        guard !isConnecting,let saved=AppPreferences.shared.string(forKey:"watchIdentifier"),
+              let pair=AppPreferences.shared.string(forKey:"cirqaReviewBand")?.split(separator:"|"),
+              pair.count==2,String(pair[0])==saved,let unit=UInt32(pair[1]),unit>0 else {return nil}
+        return String(unit)
+    }
+    var bandArchiveID:String? {
+        guard let info=session?.deviceInfo, info.needsNativeMLR, info.unitID>0 else {return nil}
+        return String(info.unitID)
+    }
     var isTransferringFiles: Bool { session?.isSyncing == true }
     @Published var showAllDevices = false { didSet { publishNearby() } }
     private(set) var archiveRegion: GarminRegion = .china
@@ -76,6 +90,8 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
     @Published private(set) var sessionActivated = false
     var onSample: ((MetricSample) -> Void)?
+    // Only single-interval packets may enter the live beat accumulator.
+    var onInterval: ((Double?, Date) -> Void)?
     var onUnavailable: ((MetricKind, String) -> Void)?
     var onLog: ((String) -> Void)?
     var accountGUID: String?
@@ -298,12 +314,14 @@ final class WatchBluetooth: NSObject, ObservableObject {
         disconnect(); selected = nil; peripherals.removeAll(); discovery.reset(); nearby.removeAll()
         AppPreferences.shared.removeObject(forKey: "watchIdentifier")
         AppPreferences.shared.removeObject(forKey: "watchName")
+        AppPreferences.shared.removeObject(forKey: "cirqaReviewBand")
         status = "已清除软件保存的手表连接，可重新扫描配对"
         transferStatus = "等候重新建立佳明协议通道"
         onLog?(status)
     }
 
     private func clearConnectionData() {
+        connectedSince=nil
         isConnected = false; isConnecting = false; canSyncFiles = false; protocolReady = false
         availableMetrics.removeAll(); registeredMetrics.removeAll(); liveSampleCount = 0; lastLiveSampleAt = nil
         batteryCharging = nil; batteryEstimatedHoursRemaining = nil
@@ -537,10 +555,11 @@ final class WatchBluetooth: NSObject, ObservableObject {
             self.liveSampleCount += 1; self.lastLiveSampleAt = Date()
             self.onSample?(MetricSample(kind: .watchBattery, value: reading.percent, source: "Garmin 手表电池"))
         }
-        engine.onRealtimeData = { [weak self] serviceID, data in
-            guard let self else { return }
+        engine.onRealtimeData = { [weak self,weak engine] serviceID, data in
+            guard let self,let engine,self.session === engine else { return }
             do {
                 let (kind, value) = try MetricPacketParser.realtime(service: serviceID, data: data)
+                if serviceID==12 {self.onInterval?(data.count==2 ? value:nil,Date())}
                 self.availableMetrics.insert(kind)
                 self.liveSampleCount += 1; self.lastLiveSampleAt = Date()
                 self.onSample?(MetricSample(kind: kind, value: value, source: "Garmin 实时\(kind.definition.title)"))
@@ -549,7 +568,11 @@ final class WatchBluetooth: NSObject, ObservableObject {
                 if let kind { self.onUnavailable?(kind, "手表暂未提供有效读数") }
             }
         }
-        engine.onDeviceInfo = { [weak self] info in
+        engine.onDeviceInfo = { [weak self, weak engine] info in
+            guard let engine, self?.session === engine else {return}
+            if info.needsNativeMLR,info.unitID>0,let uuid=self?.selected?.identifier.uuidString {
+                AppPreferences.shared.set(uuid+"|"+String(info.unitID),forKey:"cirqaReviewBand")
+            }
             self?.onDeviceID?(String(info.deviceID))
             self?.canSyncFiles = self?.session?.canTransferFiles == true
         }
@@ -594,6 +617,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
            let service = kind.definition.service, ![6, 7, 13].contains(service) {
             do {
                 let (_, value) = try MetricPacketParser.realtime(service: service, data: data)
+                if service==12 {onInterval?(data.count==2 ? value:nil,Date())}
                 availableMetrics.insert(kind); liveSampleCount += 1; lastLiveSampleAt = Date(); onSample?(MetricSample(kind: kind, value: value, source: "Garmin 实时\(kind.definition.title)"))
             } catch { onUnavailable?(kind, "手表暂未提供有效读数") }
             return
@@ -668,6 +692,7 @@ extension WatchBluetooth {
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral.identifier == selected?.identifier else { return }
         connectTimeout?.cancel(); isConnecting = false
+        connectedSince=Date()
         reconnectAttempt = 0; isConnected = true; status = "已连接 \(connectedName)"
         gatt.removeAll(); availableMetrics.removeAll(); registeredMetrics.removeAll(); subscribed.removeAll(); canSyncFiles = false; protocolReady = false; liveSampleCount = 0; lastLiveSampleAt = nil
         batteryCharging = nil; batteryEstimatedHoursRemaining = nil
