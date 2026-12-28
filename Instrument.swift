@@ -29,20 +29,21 @@ struct Instrument: Sendable {
   ]
   static let ids = [
     "heartRate", "respiration", "hrv", "spo2", "bodyBattery", "stress", "steps", "calories",
-    "daily.vigorousIntensityMinutes", "floors", "activeTime", "pushes", "trainingReadiness",
+    "daily.vigorousIntensityMinutes", "floors", "activeTime", "trainingReadiness",
   ]
   static let labels = [
-    "心率", "呼吸频率", "心搏间期", "血氧饱和度", "身体电量", "压力指数", "累计步数", "消耗热量", "高强度活动", "楼层", "活动时间", "推行次数",
+    "心率", "呼吸频率", "心搏间期", "血氧饱和度", "身体电量", "压力指数", "累计步数", "消耗热量", "高强度活动", "楼层", "活动时间",
     "训练准备度",
   ]
   static let units = [
-    "bpm", "brpm", "ms", "%", "pts", "pts", "steps", "kcal", "min", "floors", "min", "pushes",
+    "bpm", "brpm", "ms", "%", "pts", "pts", "steps", "kcal", "min", "floors", "min",
     "pts",
   ]
   // Slot 8 accepts only a dedicated vigorous counter, never the weighted
   // intensityMinutes service. Floors are collected for file
   // compatibility but not presented or included in an interpretation.
   static let visible = Array(0...8)
+  static let optionalMetrics = Array(10..<ids.count)
   static let totals = [2, 6, 7, 8]
   static let demo = InstrumentDemo.resting.values
   static let report = InstrumentDemo.resting.report

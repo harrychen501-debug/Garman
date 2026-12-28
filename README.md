@@ -1,10 +1,10 @@
-# Garmean 2.0.0
+# Garmean 2.0.1
 
-[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.0.0/Garmean-macOS-arm64.zip) · [版本说明](https://github.com/harrychen501-debug/Garmean/releases/tag/v2.0.0) · Apple Silicon · macOS 14 及以上
+[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.0.1/Garmean-macOS-arm64.zip) · [版本说明](https://github.com/harrychen501-debug/Garmean/releases/tag/v2.0.1) · Apple Silicon · macOS 14 及以上
 
 Garmean 通过蓝牙直连 CIRQA 手环，把当前体征、昨日变化和八周趋势放在 Mac 菜单栏里。实时查看与历史记录无需登录 Garmin。
 
-此版本已使用 Developer ID 签名并通过 Apple 公证。下载后解压，退出旧版，将 Garmean.app 拖到「应用程序」并打开，按提示允许蓝牙访问。使用 1.0.0 预发布版的用户请手动安装本版。
+此版本已使用 Developer ID 签名并通过 Apple 公证。从 2.0.0 正式版升级时，先退出应用，确保已将 Garmean.app 拖到「应用程序」。联网重新打开，在实时面板右上角点击「可用更新」，确认后自动下载并重启。手动安装时，下载后解压，退出旧版，将 Garmean.app 拖到「应用程序」并打开，按提示允许蓝牙访问。使用 1.0.0 预发布版的用户请手动安装本版。
 
 <img width="528" src="Garmean-demo.png" alt="Garmean 菜单栏原生面板，演示数据">
 
@@ -19,7 +19,7 @@ Garmean 通过蓝牙直连 CIRQA 手环，把当前体征、昨日变化和八�
 
 ## 构建与复测
 
-[下载完整分层源码、测试与离线演示](Garmean-2.0.0-source.zip)。解压进入 Garmean 目录，在安装了 Xcode Command Line Tools 的 Apple Silicon Mac 上运行以下命令。
+[下载完整分层源码、测试与离线演示](Garmean-2.0.1-source.zip)。解压进入 Garmean 目录，在安装了 Xcode Command Line Tools 的 Apple Silicon Mac 上运行以下命令。
 
 ```bash
 BUNDLE_ID=local.garmean.instrument bash build-release.sh

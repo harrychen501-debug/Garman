@@ -296,7 +296,7 @@ private struct ReviewRequest: Equatable {
   }
   private var extra: [Int] {
     if model.preview { return [] }
-    return (10..<13).filter { i in
+    return Instrument.optionalMetrics.filter { i in
       guard let k = MetricKind(rawValue: Instrument.ids[i]) else { return false }
       return band.availableMetrics.contains(k) || reading(k) != nil
     }

@@ -102,7 +102,7 @@ struct PersonalAnalysis {
   static let counters = [
     ("steps", "步数"), ("calories", "累计总消耗（千卡）"), ("intensityMinutes", "中高强度合计分钟"),
     ("daily.vigorousIntensityMinutes", "高强度活动分钟"),
-    ("activeTime", "活动分钟"), ("pushes", "推行次数"), ("trainingReadiness", "训练准备度"),
+    ("activeTime", "活动分钟"), ("trainingReadiness", "训练准备度"),
   ]
   static func n(_ v: Double?, _ d: Int = 1) -> String {
     guard let v else { return "缺测" }
@@ -340,7 +340,7 @@ struct PersonalAnalysis {
     }
     let monitor = [
       ("walkSteps", "步行计数"), ("runSteps", "跑步计数"), ("fitSteps", "监测计数"),
-      ("moderateMinutes", "中等强度分钟"), ("vigorousMinutes", "高强度分钟"), ("fitPushes", "推行计数"),
+      ("moderateMinutes", "中等强度分钟"), ("vigorousMinutes", "高强度分钟"),
     ]
     let summaries = monitor.compactMap { id, name -> String? in
       guard let p = today.tracks[id]?.points.values.max(by: { $0.date < $1.date }) else {

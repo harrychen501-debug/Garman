@@ -45,12 +45,12 @@ enum MetricCategory: String, CaseIterable, Identifiable {
         case .movement: return "figure.walk"; case .sleep: return "bed.double.fill"; case .respiratory: return "lungs.fill"; case .solar: return "sun.max.fill"; case .energy: return "flame.fill"
         }
     }
-    var metrics: [MetricKind] { MetricKind.allCases.filter { !$0.isDeviceStatus && $0.category == self } }
+    var metrics: [MetricKind] { MetricKind.allCases.filter { $0.isDisplayMetric && $0.category == self } }
 }
 
 extension MetricKind {
     var relatedTrend: MetricKind? {
-        if isDeviceStatus { return nil }
+        if !isDisplayMetric { return nil }
         if isOvernightHRV { return nil }
         guard timelineKind == nil else { return timelineKind }
         switch category {
@@ -109,10 +109,10 @@ enum MetricLayout {
     static func available(readings: Set<MetricKind>, registered: Set<MetricKind>, discovered: Set<MetricKind>) -> Set<MetricKind> {
         // A registration acknowledgement can exist for a service which never
         // yields measurements on this model (for example wheelchair pushes).
-        readings.filter { !$0.isDeviceStatus }
+        readings.filter { $0.isDisplayMetric }
     }
     static func ordered(selection: Set<MetricKind>, order: [String]) -> [MetricKind] {
-        let selection = selection.filter { !$0.isDeviceStatus }
+        let selection = selection.filter { $0.isDisplayMetric }
         var result: [MetricKind] = [], seen: Set<MetricKind> = []
         for raw in order {
             if let kind = MetricKind(rawValue: raw), selection.contains(kind), seen.insert(kind).inserted { result.append(kind) }
@@ -123,7 +123,7 @@ enum MetricLayout {
     /// Promote the user's first three selections, then group remaining metrics
     /// without changing saved order or implying a common measurement time.
     static func dashboardSections(_ ordered: [MetricKind]) -> [DashboardMetricSection] {
-        let metrics = ordered.filter { !$0.isDeviceStatus }
+        let metrics = ordered.filter { $0.isDisplayMetric }
         guard !metrics.isEmpty else { return [] }
         var sections = [DashboardMetricSection(id: "focus", title: L10n.text("重点指标"), metrics: Array(metrics.prefix(3)))]
         let remaining = Array(metrics.dropFirst(3))
@@ -142,8 +142,8 @@ enum MetricLayout {
         return result.map(\.rawValue)
     }
     static func selected(_ key: String, fallback: Set<MetricKind>) -> Set<MetricKind> {
-        guard let ids = AppPreferences.shared.object(forKey: key) as? [String] else { return fallback.filter { !$0.isDeviceStatus } }
-        return Set(ids.compactMap(MetricKind.init(rawValue:)).filter { !$0.isDeviceStatus })
+        guard let ids = AppPreferences.shared.object(forKey: key) as? [String] else { return fallback.filter { $0.isDisplayMetric } }
+        return Set(ids.compactMap(MetricKind.init(rawValue:)).filter { $0.isDisplayMetric })
     }
 }
 

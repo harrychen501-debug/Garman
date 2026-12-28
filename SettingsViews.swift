@@ -523,7 +523,7 @@ struct WatchPage: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider()
                     Text(L10n.text("已发现的指标")).font(PulseTheme.font(size: 13, weight: .semibold))
-                    ForEach(MetricKind.allCases.filter { !$0.isDeviceStatus && $0.definition.service != nil }) { kind in
+                    ForEach(MetricKind.allCases.filter { $0.isDisplayMetric && $0.definition.service != nil }) { kind in
                         HStack { MetricIcon(kind: kind).foregroundStyle(PulseTheme.color(kind)); Text(L10n.text(kind.title)); Spacer(); Text(L10n.text(bluetooth.availableMetrics.contains(kind) ? "已收到或已发现" : bluetooth.registeredMetrics.contains(kind) ? "已订阅，等待读数" : "未开放或待检测")).foregroundStyle(PulseTheme.secondary) }.font(PulseTheme.font(size: 12))
                     }
                     Divider().overlay(Color.primary.opacity(0.07))

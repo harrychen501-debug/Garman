@@ -385,7 +385,7 @@ final class AppModel: ObservableObject {
     func refreshMetricsNow() { Task { await refreshHealthMetrics(force: true) } }
     func widgetSnapshot() -> PulseWidgetSnapshot {
         let day = Calendar.current.startOfDay(for: now)
-        let readings = MetricKind.allCases.filter { !$0.isDeviceStatus && widgetMetrics.contains($0) }.map { kind -> PulseWidgetReading in
+        let readings = MetricKind.allCases.filter { $0.isDisplayMetric && widgetMetrics.contains($0) }.map { kind -> PulseWidgetReading in
             let sample = metrics[kind], series = series(for: kind)
             let canonical = kind.timelineKind ?? kind
             let fixedRange = ["solarIntensity", "bodyBattery", "stress", "spo2", "trainingReadiness"].contains(canonical.rawValue)
@@ -557,6 +557,7 @@ final class AppModel: ObservableObject {
 
     func openMetric(_ kind: MetricKind, day: Date? = nil) {
         if kind.isDeviceStatus { openSettings(.watch); return }
+        guard kind.isDisplayMetric else { return }
         detailDay = day ?? Date(); openSettings(.overview); detailMetric = kind
         Task { await refreshSeries(day: detailDay) }
     }

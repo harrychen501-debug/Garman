@@ -110,7 +110,10 @@ struct DayReview: Sendable {
     napRevisions.values.filter { !$0.deleted && $0.duration != nil }.sorted { $0.start < $1.start }
   }
   var hasData: Bool {
-    !naps.isEmpty || !tracks.isEmpty || !last.isEmpty || !sleep.isEmpty || !activities.isEmpty
+    // Preserve compatibility with old records without counting hidden-only days.
+    func included(_ key: String) -> Bool { key != "pushes" && key != "fitPushes" }
+    return !naps.isEmpty || tracks.keys.contains(where: included) || last.keys.contains(where: included)
+      || !sleep.isEmpty || !activities.isEmpty
   }
   private static let ranges: [String: ClosedRange<Double>] = [
     "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766,

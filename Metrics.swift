@@ -29,6 +29,8 @@ struct MetricKind: RawRepresentable, Codable, Hashable, CaseIterable, Identifiab
     var symbol: String { definition.symbol }
     var group: MetricGroup { definition.group }
     var isDeviceStatus: Bool { self == .watchBattery }
+    // Keep service 29 decodable for existing archives and protocol diagnostics.
+    var isDisplayMetric: Bool { !isDeviceStatus && rawValue != "pushes" }
     var short: String { definition.short.isEmpty ? title : L10n.text(definition.short) }
     static var allCases: [Self] { definitions.map { Self(rawValue: $0.id)! } }
     static let heartRate = Self(rawValue: "heartRate")!
@@ -105,7 +107,7 @@ enum MetricOrigin: String, Codable { case watch, cloud, estimated }
 
 enum MetricSelection {
     static func load(_ key: String, includeSolar: Bool) -> Set<MetricKind> {
-        if let ids = AppPreferences.shared.object(forKey: key) as? [String] { return Set(ids.compactMap(MetricKind.init(rawValue:))) }
+        if let ids = AppPreferences.shared.object(forKey: key) as? [String] { return Set(ids.compactMap(MetricKind.init(rawValue:)).filter { $0.isDisplayMetric }) }
         if key == "menuMetrics" { return [.heartRate, .bodyBattery] }
         var values: Set<MetricKind> = [.bodyBattery]
         for (kind, legacy) in [(MetricKind.heartRate, "showHeart"), (.stress, "showStress"), (.steps, "showSteps")] {
