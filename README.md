@@ -1,6 +1,6 @@
-# Garmean 2.0.5
+# Garmean 2.0.6
 
-[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.0.5/Garmean-macOS-arm64.zip) · [版本说明](RELEASE_NOTES.md) · Apple Silicon · macOS 14 及以上
+[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.0.6/Garmean-macOS-arm64.zip) · [版本说明](RELEASE_NOTES.md) · Apple Silicon · macOS 14 及以上
 
 Garmean 通过蓝牙直连 CIRQA 手环，在 Mac 菜单栏显示实时读数和历史趋势。首次安装时，解压后把 Garmean.app 拖到「应用程序」并允许蓝牙访问。已安装的正式版会在联网时检查更新，有新版时可在面板右上角确认安装。
 
@@ -14,7 +14,7 @@ Garmean 通过蓝牙直连 CIRQA 手环，在 Mac 菜单栏显示实时读数和
 
 ## 构建与复测
 
-[完整分层源码、测试与演示](Garmean-2.0.5-source.zip)。解压后进入 Garmean 目录，按 README.md 操作。正式包使用分层源码构建。根目录的扁平源码也可在装有 Xcode 的 Apple Silicon Mac 上运行 `bash build-release.sh`，默认使用本地临时签名。字体和许可见源码包内 Resources/Fusion。
+[完整分层源码、测试与演示](Garmean-2.0.6-source.zip)。解压后进入 Garmean 目录，按 README.md 操作。正式包使用分层源码构建。根目录的扁平源码也可在装有 Xcode 的 Apple Silicon Mac 上运行 `bash build-release.sh`，默认使用本地临时签名。字体和许可见源码包内 Resources/Fusion。
 
 ## 致谢
 
