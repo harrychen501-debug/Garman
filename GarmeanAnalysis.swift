@@ -57,7 +57,8 @@ import Darwin
         let generation=model.localHistoryGeneration,link=model.bluetooth.connectedSince
         let token=UUID()
         request=token
-        var live=LiveSnapshot(connected:model.bluetooth.isConnected,variability:model.liveVariability(at:now).value)
+        let hrv=model.liveVariability(at:now)
+        var live=LiveSnapshot(connected:model.bluetooth.isConnected,variability:hrv.value,recentHRV:hrv.recent)
         var recent=[(String,Date,Double)]()
         if let since=model.bluetooth.connectedSince,live.connected,model.bluetooth.bandArchiveID==device {
             for key in Instrument.ids + ["intensityMinutes"] {
@@ -115,23 +116,39 @@ import Darwin
               preparedOnline==model.bluetooth.isConnected,!model.isMaintainingLocalStorage,!model.isClearingReadingHistory else {
             error="快照已过期或连接状态改变，请重新生成摘要。";return
         }
+        start(packet,model:model)
+    }
+
+    private func start(_ packet: AnalysisPacket, model: AppModel) {
         guard let cli=Self.executable else {error="未找到 Codex CLI，请安装并登录后重试。";return}
         do {
             let job=try CodexSummaryJob(executable:cli,packet:packet)
             let output=job.answer
-            job.process.terminationHandler={ [weak self] finished in
+            job.process.terminationHandler={ [weak self, weak model] finished in
                 let result=CodexSummaryJob.finish(output,success:finished.terminationStatus==0)
                 Task { @MainActor [weak self] in
                     guard let self,self.process === finished else {return}
                     self.timeout?.cancel();self.timeout=nil;self.process=nil;self.busy=false
-                    if let result {self.text=packet.displayText(result)}
-                    else {self.error="分析未完成，请检查网络、Codex CLI 版本和登录状态。"}
+                    guard let result else {
+                        self.error="分析未完成，请检查网络、Codex CLI 版本和登录状态。";return
+                    }
+                    guard let model, self.preparedFor==model.bluetooth.reviewArchiveID,
+                          self.preparedHistory==model.localHistoryGeneration,
+                          self.preparedZone==TimeZone.current,
+                          !model.isMaintainingLocalStorage,!model.isClearingReadingHistory else {
+                        self.error="手环或本机记录已更改，请重新分析。";return
+                    }
+                    if let reading=DailyObservations.filter(result) {
+                        self.text=reading
+                    } else {
+                        self.error="这段时间没有新的发现。"
+                    }
                 }
             }
             try job.start()
             process=job.process;busy=true
             timeout=Task { @MainActor [weak self,weak child=job.process] in
-                try? await Task.sleep(nanoseconds:90_000_000_000)
+                try? await Task.sleep(nanoseconds:packet.question == nil ? 300_000_000_000 : 180_000_000_000)
                 guard !Task.isCancelled,let self,let child,self.process === child else {return}
                 self.cancel();self.error="分析超时，请稍后再试。"
             }

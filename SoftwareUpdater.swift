@@ -7,7 +7,7 @@ final class PulseUpdater: ObservableObject {
         didSet {
             release = nil
             lastChecked = nil
-            status = parsedRepository == nil ? "仅支持官方 Garmean 发布仓库" : "准备检查 GitHub Releases"
+            status = parsedRepository == nil ? "仅支持官方 Garman 发布仓库" : "准备检查 GitHub Releases"
         }
     }
     @Published var automaticChecks = AppPreferences.shared.object(forKey: "automaticUpdateChecks") as? Bool ?? true {
@@ -70,7 +70,7 @@ final class PulseUpdater: ObservableObject {
     func check(automatic: Bool = false) async {
         guard !isChecking, !isInstalling else {return}
         if automatic && !schedule.start(at:Date(),lastSuccess:lastChecked,enabled:automaticChecks,busy:false) {return}
-        guard let repo = parsedRepository else { status = "仅支持官方 Garmean 发布仓库"; return }
+        guard let repo = parsedRepository else { status = "仅支持官方 Garman 发布仓库"; return }
         isChecking = true; status = "正在检查可用更新"
         defer { isChecking = false }
         do {

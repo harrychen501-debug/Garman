@@ -211,42 +211,59 @@ extension InstrumentDemo {
   }
   func reply(to question: String, connected: Bool) -> String {
     let topic = question.uppercased()
-    if topic.contains("HRV") || topic.contains("变异") {
+    if topic.contains("HRV") || topic.contains("变异") || topic.contains("间隔") {
+      if topic.contains("间隔") {
+        return "心跳间隔是刚才两次心跳隔了多久。HRV 看最近一分钟里，每次间隔跟上一次差多少。比如连续三个间隔是 950、980、950 毫秒，这个例子里的 HRV 就是 30 毫秒。每来一次心跳，计算用的这一分钟也会跟着往前移。"
+      }
+      if !["昨晚","昨天","夜间","睡眠","睡觉","一晚","夜里","7天","7 天","七天"].contains(where:topic.contains) {
+        guard connected, let value = variability.value else { return "现在没有实时 HRV。" }
+        let ms = DayReview.number(value.value) + " ms"
+        if self == .moving { return "走动时心跳加快，间隔往往更整齐，HRV 暂时下降很常见。你现在是 " + ms + "，适合和上次走路时比。" }
+        let context = self == .change ? "你今早走动很少，心跳却比平常快。昨晚睡得也比平时差，可能还没缓过来。" : "你这会儿走动很少，心率和呼吸都接近平常。"
+        return context + "最近一分钟的 HRV 是 " + ms + "。同样安静时，HRV 在你平常范围里偏高，通常说明身体比较放松。"
+      }
       return self == .change
-        ? "你昨晚的 HRV 是 35 ms，比前一晚低 13 ms。近 7 天的中位数为 48 ms。"
-        : "你昨晚的 HRV 是 47 ms，比前一晚低 1 ms，接近你近 7 天的中位数 48 ms。"
+        ? "你昨晚恢复得比平时差一些。夜间 HRV 从 48 ms 降到 35 ms，今天一早的静息心率也比平时高。"
+        : "昨晚的 HRV 跟你平时差不多，和前一晚只差 1 ms，今早的静息心率也很接近平常。"
     }
     if topic.contains("睡") {
-      return self == .change ? "你昨晚的睡眠总分是 61 分，夜间 HRV 为 35 ms。" : "你昨晚的睡眠总分是 80 分，夜间 HRV 为 47 ms。"
+      return self == .change ? "昨晚睡得比平时差一些。除了睡眠总分下降，你睡着时的心跳也比平时快。" : "昨晚睡得跟平时差不多，睡眠总分 80%，夜间 HRV 也接近平常。"
     }
-    if !connected || self == .missing { return answer(connected: connected) }
+    if !connected { return "手环已断开，当前没有实时读数。" }
+    if self == .missing { return "当前缺测，最近一组心率和呼吸记录在 09:40。" }
     if topic.contains("步") || topic.contains("活动") || topic.contains("运动") {
-      return self == .moving ? answer(connected: true) : "截至 09:45，你今天累计走了 \(values[6]) 步。"
+      return self == .moving ? "09:32 到 09:45，你多走了 698 步，心率和呼吸也在这段时间一起上升。" : "截至 09:45，你今天累计走了 \(values[6]) 步。"
     }
-    if topic.contains("氧") { return "你在 09:45 的血氧读数为 \(values[3])%。" }
-    if topic.contains("呼吸") { return "你在 09:45 的呼吸频率为 \(values[1]) brpm。" }
-    if topic.contains("电量") { return "你在 09:45 的身体电量为 \(values[4])%。" }
+    if topic.contains("氧") { return "这会儿血氧跟你过去几周早上差不多，现在是 \(values[3])%。" }
+    if topic.contains("呼吸") { return (self == .moving ? "刚才走动时，呼吸和心率一起加快。" : self == .change ? "这会儿走动很少，呼吸和心率却都比平常这个时间快。" : "呼吸和你平常早上差不多，现在是 15.2 brpm。") }
+    if topic.contains("电量") {
+      if topic.contains("算") { return "手环根据心跳间隔的变化、身体压力、睡眠和活动来估算还剩多少精力。走动多时通常会消耗，安静休息时也可能慢慢补回来。" }
+      if self == .change { return "早上还没怎么走动，电量就只剩 23%，比你平常这个时间低得多。昨晚睡得也比平时差，今天可以把费力的事往后放。" }
+      return self == .moving ? "刚才走动时，电量从 79% 降到 62%，大部分消耗集中在最后几分钟。" : "你早上走的路比平时多，电量还有 76%，跟平常这个时间差不多。"
+    }
     if topic.contains("压力") {
-      return values[5].isEmpty ? "当前没有压力读数。" : "你在 09:45 的压力指数为 \(values[5])%。"
+      return values[5].isEmpty ? "当前没有压力读数。" : (self == .change ? "你走动很少，身体压力却比平常这个时间高，心跳也更快。" : "今天早上身体压力是 28%，和往常差不多。")
     }
     if topic.contains("心率") || topic.contains("心跳") {
       if topic.contains("静息") { return self == .change ? "今天的静息心率为 63 bpm。" : "今天的静息心率为 55 bpm。" }
-      return "你在 09:45 的心率为 \(values[0]) bpm。"
+      return (self == .moving ? "刚才走动时，心率升到 124 bpm，呼吸也加快了，最后五分钟最明显。" : self == .change ? "最近走动很少，心率却有 88 bpm，比平时快，今天的静息心率也偏高。" : "现在心率 72 bpm。最近走动很少，心率和呼吸都跟平常这个时间差不多。")
     }
     return "演示数据支持询问心率、睡眠、HRV、步数、压力、血氧、呼吸和身体电量。"
   }
 
   func answer(connected: Bool) -> String {
-    if !connected { return "手环已断开，当前没有实时读数。" }
+    // Each scene has a different morning but shares yesterday's two walks
+    // and the same 56 complete days in simulatedRecords(connected:).
+    let prefix = connected ? "" : "断开前的记录\\n\\n"
     switch self {
     case .resting:
-      return "你今早的心率和呼吸接近平时。昨晚的 HRV 为 47 ms，和前一晚相差 1 ms。"
+      return prefix + "你早上走得比平时多，最近一刻钟却只增加了几十步。心率和呼吸都在你平时这个时间的范围。如果你刚走完一段路坐下来，身体已经慢下来了，按原计划安排上午就好。"
     case .moving:
-      return "你在 09:32 到 09:45 之间多走了 698 步，心率和呼吸也在这段时间一起上升。"
+      return prefix + "你这会儿很像在走路。十三分钟多了 698 步，心率和呼吸一起加快，变化主要集中在最后五分钟。\\n\\n如果你正赶路，快到目的地时放慢脚步，留几分钟缓和。"
     case .change:
-      return "你昨晚的 HRV 从前一晚的 48 ms 降到 35 ms。今天的静息心率为 63 bpm，比你近 28 天的中位数高 9 bpm。"
+      return prefix + "你这会儿走动很少，心率却高于平时。更值得留意的是，这个变化昨晚就有了线索。\\n\\n夜间 HRV 从 48 ms 降到 35 ms，今天的静息心率比过去四周的中位数高 9 bpm。两项变化加在一起，今天早晨的恢复表现比平时弱一些。\\n\\n如果你今天原本打算快走，开头几分钟先用能轻松说话的速度走。"
     case .missing:
-      return "你最近一次心率记录在 09:40，之后没有新的读数。"
+      return prefix + "九点半前你已经走了不少路。随后有记录的九分钟里，平均心率约为 73 bpm，和你平常这个时间接近。"
     }
   }
 }

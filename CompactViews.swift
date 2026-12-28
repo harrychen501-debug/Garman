@@ -133,7 +133,7 @@ struct MenuPopover: View {
                 .foregroundStyle(PulseTheme.mint)
                 .frame(width: 24, height: 24)
                 .background(PulseTheme.mint.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            Text(L10n.text("Garmean"))
+            Text(L10n.text("Garman"))
                 .font(PulseTheme.font(size: 15, weight: .semibold))
                 .lineLimit(1)
             if PulseRuntime.isDevelopmentBuild || model.preview {
@@ -189,7 +189,7 @@ struct MenuPopover: View {
             Divider()
             Button(L10n.text("设置…")) { model.openSettings(model.settingsPage) }
                 .keyboardShortcut(",", modifiers: .command)
-            Button(L10n.text("退出 Garmean")) { model.onQuit?() }.keyboardShortcut("q", modifiers: .command)
+            Button(L10n.text("退出 Garman")) { model.onQuit?() }.keyboardShortcut("q", modifiers: .command)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 12, weight: .semibold))

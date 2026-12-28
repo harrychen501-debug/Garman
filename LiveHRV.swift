@@ -14,6 +14,8 @@ struct LiveHRV: Sendable {
   struct Display: Sendable {
     var value: Reading?
     var plot = [Int: Double]()
+    // Rolling one-minute snapshots stay in the selected transport, never on disk.
+    var recent = [Int: Reading]()
     var number: String { DayReview.number(value?.value) }
     var statusText = "等待手环发送逐搏间期。"
     var badge = ""
@@ -27,6 +29,7 @@ struct LiveHRV: Sendable {
   }
   private var samples = [Interval]()
   private var trace = [Int: Reading]()
+  private var minuteReadings = [Int: Reading]()
   private var current: Reading?
   private var unit = ""
   private var link: Date?
@@ -254,6 +257,11 @@ struct LiveHRV: Sendable {
     current = point
     let key = TrendGrid.slot(point.at)
     trace[key] = point
+    let minute = Int(point.at.timeIntervalSince1970 / 60)
+    minuteReadings[minute] = point
+    if minuteReadings.count > 32 {
+      minuteReadings = minuteReadings.filter { $0.key >= minute - 30 && $0.key <= minute }
+    }
     if trace.count > TrendGrid.count + 8 {
       trace = trace.filter { $0.key >= key - TrendGrid.count }
     }
@@ -312,6 +320,7 @@ struct LiveHRV: Sendable {
     var answer = Display(statusText: status(at: now))
     if let current, (0...2.5).contains(now.timeIntervalSince(current.at)) { answer.value = current }
     let grid = TrendGrid(now)
+    answer.recent = minuteReadings
     for p in trace.values where p.at <= now {
       if let c = grid.column(p.at) { answer.plot[c] = p.value }
     }

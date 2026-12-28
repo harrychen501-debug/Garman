@@ -113,7 +113,7 @@ struct FloatingPulseView: View {
                         .lineLimit(1)
                 }
             } else {
-                Text(L10n.text("Garmean"))
+                Text(L10n.text("Garman"))
                     .font(PulseTheme.font(size: 11.5, weight: .semibold))
             }
             Spacer(minLength: 4)

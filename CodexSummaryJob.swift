@@ -47,6 +47,7 @@ struct CodexSummaryJob {
       job.arguments =
         [
           "--no-daemon", "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check",
+          "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"ultra\"",
           "--ignore-user-config", "--sandbox", "read-only", "--color", "never",
           "-c", "web_search=\"disabled\"", "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0",
         ]

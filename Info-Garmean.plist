@@ -5,9 +5,9 @@
     <key>ATSApplicationFontsPath</key>
     <string>Fusion/10/</string>
     <key>CFBundleName</key>
-    <string>Garmean</string>
+    <string>Garman</string>
     <key>CFBundleDisplayName</key>
-    <string>Garmean</string>
+    <string>Garman</string>
     <key>CFBundleExecutable</key>
     <string>Garmean</string>
     <key>CFBundleIdentifier</key>

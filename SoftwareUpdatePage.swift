@@ -76,7 +76,7 @@ struct SoftwareUpdatePage: View {
     private var versionHeader: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Label(L10n.text("Garmean"), systemImage: "waveform.path.ecg").font(PulseTheme.font(size: 17, weight: .semibold))
+                Label(L10n.text("Garman"), systemImage: "waveform.path.ecg").font(PulseTheme.font(size: 17, weight: .semibold))
                 Text("v\(updater.displayVersion)").font(PulseTheme.font(size: 13, design: .monospaced)).foregroundStyle(PulseTheme.secondary)
             }
             Text(L10n.text(updater.status)).font(PulseTheme.font(size: 12)).foregroundStyle(PulseTheme.secondary).textSelection(.enabled)

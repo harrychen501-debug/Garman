@@ -23,7 +23,7 @@ struct SettingsRootView: View {
                         .foregroundStyle(PulseTheme.mint)
                         .frame(width: 28, height: 28)
                         .background(PulseTheme.mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    Text(L10n.text("Garmean"))
+                    Text(L10n.text("Garman"))
                         .font(PulseTheme.font(size: 16, weight: .semibold))
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .accessibilityIdentifier("app-brand")
@@ -462,7 +462,7 @@ struct WatchPage: View {
                     .font(PulseTheme.font(size: 12, weight: .medium))
                 if bluetooth.managerState != 4 {
                     Text(L10n.text(bluetooth.access == .denied
-                        ? "请打开“系统设置 → 隐私与安全性 → 蓝牙”，允许 Garmean 访问，再返回此页重试。你仍可登录设备账号查看云端记录。"
+                        ? "请打开“系统设置 → 隐私与安全性 → 蓝牙”，允许 Garman 访问，再返回此页重试。你仍可登录设备账号查看云端记录。"
                         : "蓝牙用于查找你选择的手表、接收实时指标和原始文件。点击下方连接按钮后，macOS 才会请求权限；请选择“允许”。"))
                         .font(PulseTheme.font(size: 11)).foregroundStyle(PulseTheme.secondary)
                 }

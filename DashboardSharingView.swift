@@ -137,7 +137,7 @@ struct DashboardShareSheet: View {
         saving = true; error = nil
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "Garmean-\(GarminHealthMetrics.calendarDate(capturedAt)).png"
+        panel.nameFieldStringValue = "Garman-\(GarminHealthMetrics.calendarDate(capturedAt)).png"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { saving = false; return }
             Task { @MainActor in
@@ -163,7 +163,7 @@ private struct DashboardShareCanvas: View {
         VStack(alignment: .leading, spacing: 22) {
             HStack {
                 Image(systemName: "waveform.path.ecg").font(.system(size: 26)).foregroundStyle(PulseTheme.mint)
-                Text("Garmean").font(.system(size: 22, weight: .semibold, design: .rounded))
+                Text("Garman").font(.system(size: 22, weight: .semibold, design: .rounded))
                 Spacer()
                 Text(capturedAt, format: .dateTime.year().month().day()).font(.system(size: 12)).foregroundStyle(.secondary)
             }

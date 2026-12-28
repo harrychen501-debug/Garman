@@ -29,7 +29,7 @@ extension Instrument {
   mutating func header(connected: Bool, demo: Bool, battery: Int?, charging: Bool = false) {
     let mark = [0, 3, 6, 10, 14, 8, 4, 7, 11, 6, 3]
     for (i, h) in mark.enumerated() { for j in 0...h { dot(14 + i * 2, 17 - h / 2 + j, 7) } }
-    label("Garmean", 41, 7, 9, 10, 2)
+    label("Garman", 41, 7, 9, 10, 2)
     if demo { label("DEMO", 120, 13, 11, 8) }
     let percent = connected ? battery.flatMap { (0...100).contains($0) ? $0 : nil } : nil
     let amount = percent.map { "\($0)%" } ?? "--"

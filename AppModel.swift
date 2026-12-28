@@ -196,7 +196,7 @@ final class AppModel: ObservableObject {
             let samples = LatestMetricsSnapshot.load(file: AppPaths.directory("Charts").appendingPathComponent("Latest.bplist"), owner: owner)
             metrics = Dictionary(samples.map { ($0.kind, $0) }, uniquingKeysWith: { _, new in new })
         }
-        log("Garmean 已启动")
+        log("Garman 已启动")
         // Let AppKit/SwiftUI present the first frame before scans, queue restoration,
         // developer services and subscriptions with immediate initial emissions.
         startupTask = Task { @MainActor [weak self] in
@@ -417,7 +417,7 @@ final class AppModel: ObservableObject {
         let readings = menuVisibleMetrics.prefix(5).map { kind in
             "\(kind.title): \(display(kind)) \(kind.unit)"
         }.joined(separator: "; ")
-        return readings.isEmpty ? "Garmean" : "Garmean · " + readings
+        return readings.isEmpty ? "Garman" : "Garman · " + readings
     }
     func display(_ kind: MetricKind) -> String {
         guard let sample = metrics[kind], metricNotes[kind] == nil, kind.isOvernightHRV || !isStale(kind) else { return "—" }

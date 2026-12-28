@@ -346,7 +346,7 @@ struct ActivityDetailPage: View {
         // Dynamic TCX/GPX UTTypes can make NSSavePanel append the extension twice.
         // The downloaded bytes were already validated; keep the suggested name literal.
         panel.isExtensionHidden = false
-        panel.nameFieldStringValue = "Garmean-activity-" + id + "." + (format?.fileExtension ?? "json")
+        panel.nameFieldStringValue = "Garman-activity-" + id + "." + (format?.fileExtension ?? "json")
         panel.canCreateDirectories = true
         return panel
     }

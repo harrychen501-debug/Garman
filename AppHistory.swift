@@ -200,7 +200,7 @@ import UniformTypeIdentifiers
     func exportLocalData() {
         guard !preview, !isExportingLocalData, !isMaintainingLocalStorage else { return }
         let panel = NSSavePanel(); panel.allowedContentTypes = [.zip]
-        panel.nameFieldStringValue = "Garmean-Local-Data.zip"
+        panel.nameFieldStringValue = "Garman-Local-Data.zip"
         panel.prompt = L10n.text("导出暂存数据")
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         isExportingLocalData = true; localExportStatus = "正在导出暂存数据"

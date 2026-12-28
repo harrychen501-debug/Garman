@@ -72,7 +72,7 @@ struct BluetoothPermissionGuide: View {
         switch bluetooth.access {
         case .notDetermined: return "蓝牙用于查找你选择的手表、接收实时指标和原始文件。点击下方连接按钮后，macOS 才会请求权限；请选择“允许”。"
         case .allowed: return bluetooth.sessionActivated ? "已允许本机访问蓝牙。只连接你选择的手表；可随时断开或在系统设置中关闭访问。" : "系统权限已允许，但尚未开始扫描或连接。准备好后，再点击下方按钮。"
-        case .denied: return "请打开“系统设置 → 隐私与安全性 → 蓝牙”，允许 Garmean 访问，再返回此页重试。你仍可登录设备账号查看云端记录。"
+        case .denied: return "请打开“系统设置 → 隐私与安全性 → 蓝牙”，允许 Garman 访问，再返回此页重试。你仍可登录设备账号查看云端记录。"
         case .restricted: return "此 Mac 的系统策略限制了蓝牙访问。请联系设备管理员；你仍可使用设备账号和原始 FIT 导入。"
         }
     }

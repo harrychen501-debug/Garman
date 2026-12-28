@@ -504,6 +504,7 @@ private struct ReviewSnapshot {
   @ObservedObject private var band: WatchBluetooth
   @ObservedObject private var updater: PulseUpdater
   @StateObject private var analysis = GarmeanAnalysis()
+  @State private var copiedReport = false
   let onDismiss: () -> Void
   let onSize: (CGSize) -> Void
   @State private var tab: Int
@@ -953,11 +954,30 @@ private struct ReviewSnapshot {
     }
     .onAppear { if !inquiry.busy { writingQuestion = true } }
   }
+  private var readingReport: Bool {
+    tab == 0 && !analysis.busy && analysis.error.isEmpty && analysis.text.count > 180
+  }
   private var bar: some View {
     var grid = Instrument(25)
     grid.drawerBar(tab, demo: model.preview)
+    if readingReport {
+      grid.label(copiedReport ? "已复制" : "复制全文", 247, 8, 7)
+    }
     return ZStack(alignment: .topLeading) {
       grid.image.accessibilityLabel(Instrument.headings[tab])
+      if readingReport {
+        hit(copiedReport ? "已复制" : "复制全文", 237, 0, 58, 25) {
+          let pasteboard = NSPasteboard.general
+          pasteboard.clearContents()
+          copiedReport = pasteboard.setString(analysis.text, forType: .string)
+        }
+        .task(id: copiedReport) {
+          guard copiedReport else { return }
+          try? await Task.sleep(nanoseconds: 1_500_000_000)
+          if !Task.isCancelled { copiedReport = false }
+        }
+        .onDisappear { copiedReport = false }
+      }
       hit("收起", 295, 0, 57, 25) { tab = -1 }
     }.frame(width: 528, height: 37.5)
   }
@@ -990,7 +1010,7 @@ private struct ReviewSnapshot {
       if tab == 0 {
         if analysis.busy {
           HStack {
-            Text(analysis.preparing ? "正在整理本机记录…" : "Codex 正在分析这份摘要…")
+            Text(analysis.preparing ? "正在整理本机记录…" : "正在对照你的活动与恢复记录…")
             Button("取消") {
               analysis.cancel()
               tab = -1
@@ -1079,8 +1099,14 @@ private struct ReviewSnapshot {
       width: (natural.width * scale).rounded(.up), height: (natural.height * scale).rounded(.up))
     let pending = request
     VStack(spacing: 0) {
-      layout
-      if tab >= 0 { drawer.frame(width: 528, height: space, alignment: .topLeading) }
+      // Reuse the waiting panel's height so the popover stays anchored when the report arrives.
+      if readingReport {
+        header()
+        drawer.frame(width: 528, height: natural.height - 54, alignment: .topLeading)
+      } else {
+        layout
+        if tab >= 0 { drawer.frame(width: 528, height: space, alignment: .topLeading) }
+      }
     }
     .frame(width: natural.width, height: natural.height)
     .background(Color(red: 5 / 255, green: 12 / 255, blue: 14 / 255))

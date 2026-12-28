@@ -9,7 +9,10 @@ struct PanelNotes {
     let heading: Bool
   }
   static func rows(_ text: String) -> [Row] {
-    let headings: Set<String> = ["你现在", "你最近的记录", "哪里变了", "和平时相比", "可能的原因", "你可以怎么做", "记录范围"]
+    let headings: Set<String> = [
+      "你现在", "你最近的记录", "哪里变了", "和平时相比", "可能的原因", "你可以怎么做", "记录范围",
+      "今天的状态", "昨晚到今天", "活动后的变化", "这些变化意味着什么", "放到更长时间看", "还有哪些线索", "现在的状态",
+    ]
     var output = [Row]()
     for paragraph in text.components(separatedBy: "\n") {
       let title = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -17,12 +20,13 @@ struct PanelNotes {
         output.append(Row(text: "", color: 10, height: 5, heading: false))
         continue
       }
-      let heading = headings.contains(title)
+      let plainTitle = title.trimmingCharacters(in: CharacterSet(charactersIn: "#* ：:"))
+      let heading = headings.contains(plainTitle)
       let isKey = ["当前与变化  ", "个人对照  ", "夜间与恢复  ", "活动背景  ", "恢复背景  "].contains {
         title.hasPrefix($0)
       }
-      let ink = heading ? (title == "你可以怎么做" ? 11 : 7) : isKey ? 7 : 9
-      let wrapped = wrap(title)
+      let ink = heading ? (plainTitle == "你可以怎么做" ? 11 : 7) : isKey ? 7 : 9
+      let wrapped = wrap(heading ? plainTitle : title)
       for (index, line) in wrapped.enumerated() {
         let last = index == wrapped.count - 1
         output.append(

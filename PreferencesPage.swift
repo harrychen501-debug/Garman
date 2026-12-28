@@ -99,7 +99,7 @@ struct PreferencesPage: View {
         VStack(spacing: PulseLayout.sectionGap) {
             VStack(spacing:10) {
                 Image(systemName:"waveform.path.ecg").font(.system(size:48)).foregroundStyle(PulseTheme.mint)
-                Text(L10n.text("Garmean")).font(PulseTheme.font(size:24,weight:.semibold))
+                Text(L10n.text("Garman")).font(PulseTheme.font(size:24,weight:.semibold))
                 Text(L10n.text("腕上健康，桌面可见。")).foregroundStyle(PulseTheme.secondary)
                 Text(aboutVersionLabel).font(PulseTheme.font(size:12,design:.monospaced)).foregroundStyle(PulseTheme.secondary)
             }.frame(maxWidth:.infinity).padding(.vertical,18)
