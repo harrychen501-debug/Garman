@@ -1,0 +1,295 @@
+import Foundation
+import SQLite3
+
+/// A user turn is committed before invoking the CLI. An interrupted turn stays
+/// visible but is never mistaken for an answer or resubmitted automatically.
+struct ConversationTurn: Identifiable, Equatable, Sendable {
+  enum Kind: Int, Sendable { case message, report, note }
+  let id: Int64
+  var created: Date
+  var occurred: Date
+  var kind: Kind
+  var user: String
+  var reply: String?
+  var pinned: Bool
+  var feedback: Int
+  var excluded: Bool
+  var revised: Bool
+  var isQuestion: Bool { kind != .note }
+  var canRecall: Bool { !excluded && (kind == .note || reply != nil || revised || pinned) }
+}
+
+/// SQLite is part of macOS. File names are derived solely from the confirmed
+/// band identifier. All user text is a bound parameter, never SQL or a path.
+final class ConversationStore {
+  enum Failure: Error { case invalidDevice, invalidText, unsafeLocation, storage, outdated }
+  static let limit = 1200
+  private var db: OpaquePointer?
+  private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+  private enum Value { case number(Int64), instant(Date), text(String) }
+  private let fields = "id,created,occurred,kind,user,reply,pinned,feedback,excluded,revised"
+
+  /// Passing no root is reserved for an isolated in-memory demo.
+  init(root: URL?, device: String) throws {
+    var path = ":memory:"
+    if let root {
+      guard let id = UInt32(device), id > 0, String(id) == device else { throw Failure.invalidDevice }
+      let fm = FileManager.default
+      let base = root.resolvingSymlinksInPath()
+      let dir = base.appendingPathComponent("Conversations", isDirectory: true)
+      guard dir.standardizedFileURL == dir.resolvingSymlinksInPath().standardizedFileURL else {
+        throw Failure.unsafeLocation
+      }
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                             attributes: [.posixPermissions: 0o700])
+      guard try dir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+        throw Failure.unsafeLocation
+      }
+      try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+      let file = dir.appendingPathComponent(device + ".sqlite")
+      path = file.path
+      for suffix in ["","-journal","-wal","-shm"] {
+        let p = path + suffix
+        if let attrs = try? fm.attributesOfItem(atPath:p) {
+          guard attrs[.type] as? FileAttributeType == .typeRegular,
+                (attrs[.referenceCount] as? NSNumber)?.intValue == 1 else {
+            throw Failure.unsafeLocation
+          }
+        }
+      }
+    }
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
+    guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK else {
+      sqlite3_close(db); db = nil; throw Failure.storage
+    }
+    do {
+      if root != nil {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+      }
+      sqlite3_busy_timeout(db, 750)
+      try execute("PRAGMA trusted_schema = OFF")
+      try execute("PRAGMA journal_mode = DELETE")
+      try execute("PRAGMA secure_delete = ON")
+      try execute("PRAGMA synchronous = FULL")
+      let version = try integer("PRAGMA user_version")
+      guard version <= 1 else { throw Failure.outdated }
+      try execute("""
+        CREATE TABLE IF NOT EXISTS turns(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, created REAL NOT NULL, occurred REAL NOT NULL,
+          kind INTEGER NOT NULL, user TEXT NOT NULL, reply TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+          feedback INTEGER NOT NULL DEFAULT 0, excluded INTEGER NOT NULL DEFAULT 0,
+          revised INTEGER NOT NULL DEFAULT 0)
+        """)
+      try execute("CREATE INDEX IF NOT EXISTS eventTime ON turns(occurred)")
+      try execute("CREATE TABLE IF NOT EXISTS options(name TEXT PRIMARY KEY,value INTEGER NOT NULL)")
+      // Quoted answers can contain old notes. After deletion, exclusion
+      // or correction never quote earlier replies, even in another turn.
+      let watermark="""
+          INSERT OR REPLACE INTO options(name,value)
+          VALUES('ignoreRepliesThrough',max(
+            coalesce((SELECT value FROM options WHERE name='ignoreRepliesThrough'),0),
+            coalesce((SELECT max(id) FROM turns),0),old.id));
+        """
+      try execute("CREATE TRIGGER IF NOT EXISTS forgetDeleted AFTER DELETE ON turns WHEN old.reply IS NOT NULL OR old.kind=2 OR old.pinned=1 OR old.revised=1 BEGIN "+watermark+" END")
+      try execute("CREATE TRIGGER IF NOT EXISTS forgetChanged AFTER UPDATE OF user,excluded ON turns WHEN new.excluded=1 OR new.user IS NOT old.user BEGIN "+watermark+" END")
+      // Time-only corrections also change the meaning of relative dates.
+      try execute("CREATE TRIGGER IF NOT EXISTS forgetRescheduled AFTER UPDATE OF occurred,kind ON turns WHEN new.occurred IS NOT old.occurred OR new.kind IS NOT old.kind BEGIN "+watermark+" END")
+      if version == 0 { try execute("PRAGMA user_version = 1") }
+    } catch {
+      sqlite3_close(db); db = nil; throw error
+    }
+  }
+  deinit { sqlite3_close(db) }
+
+  private func execute(_ sql: String, _ arguments: [Value] = [], row: ((OpaquePointer) throws -> Void)? = nil) throws {
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let q = stmt else {
+      throw Failure.storage
+    }
+    defer { sqlite3_finalize(q) }
+    for (offset, argument) in arguments.enumerated() {
+      let i = Int32(offset + 1)
+      let status: Int32
+      switch argument {
+      case .number(let v): status = sqlite3_bind_int64(q, i, v)
+      case .instant(let v): status = sqlite3_bind_double(q, i, v.timeIntervalSince1970)
+      case .text(let v): status = sqlite3_bind_text(q, i, v, -1, transient)
+      }
+      guard status == SQLITE_OK else { throw Failure.storage }
+    }
+    while true {
+      switch sqlite3_step(q) {
+      case SQLITE_ROW: try row?(q)
+      case SQLITE_DONE: return
+      default: throw Failure.storage
+      }
+    }
+  }
+  private func integer(_ sql: String) throws -> Int {
+    var result = 0
+    try execute(sql) { result = Int(sqlite3_column_int64($0, 0)) }
+    return result
+  }
+  private func list(_ clause: String, _ args: [Value]) throws -> [ConversationTurn] {
+    var rows: [ConversationTurn] = []
+    try execute("SELECT \(fields) FROM turns " + clause, args) { q in
+      func number(_ i:Int32)->Int { Int(sqlite3_column_int64(q,i)) }
+      func date(_ i:Int32)->Date { Date(timeIntervalSince1970:sqlite3_column_double(q,i)) }
+      guard let kind = ConversationTurn.Kind(rawValue: number(3)), let text = sqlite3_column_text(q,4) else {
+        throw Failure.storage
+      }
+      let reply = sqlite3_column_text(q,5).map { String(cString:$0) }
+      rows.append(.init(id:sqlite3_column_int64(q,0),created:date(1),occurred:date(2),kind:kind,
+                        user:String(cString:text),reply:reply,pinned:number(6) != 0,
+                        feedback:number(7),excluded:number(8) != 0,revised:number(9) != 0))
+    }
+    return rows
+  }
+  func isRecallEnabled() throws -> Bool {
+    try integer("SELECT COUNT(*) FROM options WHERE name='recall' AND value=0") == 0
+  }
+  func setRecall(_ value:Bool) throws {
+    try execute("INSERT OR REPLACE INTO options(name,value) VALUES('recall',?)",[.number(value ? 1:0)])
+  }
+  func count() throws -> Int { try integer("SELECT COUNT(*) FROM turns") }
+  func page(limit:Int=40, before:Int64 = .max, search:String="", memories:Bool=false) throws -> [ConversationTurn] {
+    var clause = "WHERE id < ?"
+    var args:[Value] = [.number(before)]
+    if memories { clause += " AND excluded=0 AND (pinned=1 OR kind=2 OR revised=1)" }
+    let term = search.trimmingCharacters(in:.whitespacesAndNewlines)
+    if !term.isEmpty {
+      clause += " AND (instr(lower(user),lower(?))>0 OR instr(lower(reply),lower(?))>0)"
+      args += [.text(term),.text(term)]
+    }
+    clause += " ORDER BY id DESC LIMIT ?"
+    args.append(.number(Int64(max(1,limit))))
+    return try list(clause,args).reversed()
+  }
+
+  @discardableResult func append(_ text:String,kind:ConversationTurn.Kind,created:Date=Date(),
+                                 occurred:Date?=nil,pinned:Bool=false) throws -> Int64 {
+    let value = try checked(text)
+    try execute("INSERT INTO turns(created,occurred,kind,user,pinned) VALUES(?,?,?,?,?)",
+                [.instant(created),.instant(occurred ?? created),.number(Int64(kind.rawValue)),.text(value),.number(pinned ? 1:0)])
+    return sqlite3_last_insert_rowid(db)
+  }
+  /// Re-ask a failed question against today's records. Move it to the end
+  /// atomically so an old search result can neither hide nor backdate a reply.
+  func retry(_ turn:ConversationTurn,at now:Date=Date()) throws -> Int64 {
+    guard turn.reply == nil, turn.isQuestion, !turn.excluded else {throw Failure.outdated}
+    try execute("BEGIN IMMEDIATE")
+    do {
+      try execute("""
+        INSERT INTO turns(created,occurred,kind,user,pinned)
+        SELECT ?,?,kind,user,pinned FROM turns
+        WHERE id=? AND user=? AND kind=? AND reply IS NULL AND excluded=0 AND revised=0
+        """,[.instant(now),.instant(now),.number(turn.id),.text(turn.user),.number(Int64(turn.kind.rawValue))])
+      guard sqlite3_changes(db)==1 else {throw Failure.outdated}
+      let fresh=sqlite3_last_insert_rowid(db)
+      try remove(turn.id)
+      try execute("COMMIT")
+      return fresh
+    } catch {
+      try? execute("ROLLBACK")
+      throw error
+    }
+  }
+  private func checked(_ text:String) throws -> String {
+    let value = text.trimmingCharacters(in:.whitespacesAndNewlines)
+    guard !value.isEmpty, value.count <= Self.limit, value.utf8.count <= 8192, !value.utf8.contains(0) else {
+      throw Failure.invalidText
+    }
+    return value
+  }
+  func finish(_ id:Int64,reply:String) throws {
+    guard !reply.isEmpty,!reply.utf8.contains(0),reply.utf8.count<=65536 else {throw Failure.invalidText}
+    try execute("UPDATE turns SET reply=? WHERE id=? AND kind!=2 AND reply IS NULL AND revised=0",
+                [.text(reply),.number(id)])
+    guard sqlite3_changes(db)==1 else {throw Failure.outdated}
+  }
+  func revise(_ id:Int64,text:String,at:Date) throws {
+    // Prior answers may describe a mistaken premise. Keep them out of future recall.
+    let value = try checked(text)
+    try execute("UPDATE turns SET user=?,occurred=?,revised=1,reply=NULL,feedback=0,kind=2 WHERE id=?",
+                [.text(value),.instant(at),.number(id)])
+    guard sqlite3_changes(db)==1 else {throw Failure.outdated}
+  }
+  func pin(_ id:Int64,_ enabled:Bool) throws {
+    try execute("UPDATE turns SET pinned=?,excluded=CASE WHEN ?=1 THEN 0 ELSE excluded END WHERE id=?",
+                [.number(enabled ? 1:0),.number(enabled ? 1:0),.number(id)])
+  }
+  func exclude(_ id:Int64,_ enabled:Bool) throws {
+    try execute("UPDATE turns SET excluded=?,pinned=CASE WHEN ?=1 THEN 0 ELSE pinned END WHERE id=?",
+                [.number(enabled ? 1:0),.number(enabled ? 1:0),.number(id)])
+  }
+  func feedback(_ id:Int64,_ mark:Int) throws {
+    guard (-1...1).contains(mark) else {throw Failure.invalidText}
+    try execute("UPDATE turns SET feedback=? WHERE id=? AND reply IS NOT NULL",[.number(Int64(mark)),.number(id)])
+  }
+  func remove(_ id:Int64) throws { try execute("DELETE FROM turns WHERE id=?",[.number(id)]) }
+  func clear() throws { try execute("DELETE FROM turns") }
+}
+
+extension ConversationStore {
+  // Recall is rebuilt for each explicit request. No hidden transcript, embedding
+  // or model-generated user profile can outlive an edit or deletion.
+  func recall(question: String?, excluding: Int64, at now: Date, zone: TimeZone = .current) throws -> ConversationRecall {
+    guard try isRecallEnabled() else {return .init()}
+    let watermark=try integer("SELECT value FROM options WHERE name='ignoreRepliesThrough'")
+    let args:[Value] = [.number(excluding),.instant(now)]
+    let visible = "WHERE id<>? AND occurred<=? AND excluded=0 AND (kind=2 OR reply IS NOT NULL OR pinned=1 OR revised=1)"
+    let recent = try list(visible + " ORDER BY id DESC LIMIT 6", args)
+    let favorites = try list(visible + " AND (pinned=1 OR revised=1) ORDER BY id DESC LIMIT 12", args)
+    let notes = try list(visible + " AND kind=2 ORDER BY occurred DESC LIMIT 6",args)
+    var matches = [ConversationTurn]()
+    let terms = ConversationRecall.terms(question ?? "")
+    if !terms.isEmpty {
+      let search = terms.map { _ in "instr(lower(user),lower(?))>0" }.joined(separator:" OR ")
+      matches = try list(visible + " AND kind!=1 AND (" + search + ") ORDER BY id DESC LIMIT 12",
+                         args + terms.map{.text($0)})
+    }
+    let votes=try list(visible + " AND feedback<>0 AND kind=? AND reply IS NOT NULL AND id>? ORDER BY id DESC LIMIT 40",
+                       args+[.number(question == nil ? 1:0),.number(Int64(watermark))])
+    let preference=ConversationRecall.preferredStyle(votes.compactMap{ t in
+      t.reply.map{(t.feedback,$0)}
+    })
+    let events = try list(visible + " AND kind!=1 AND occurred>=? ORDER BY id DESC LIMIT 1800",
+                          args + [.instant(now.addingTimeInterval(-57*86400))])
+    // Never feed the assistant's past claims into the diary. Only verbatim
+    // user disclosures are eligible to enter matched-day comparisons.
+    let diary = events.compactMap { PersonalEvent.parse($0.user, at:$0.occurred, entered:$0.created,
+                                                         explicit:$0.kind == .note, zone:zone) }
+    let candidates = Array(recent.prefix(2)) + Array(favorites.prefix(4)) + Array(matches.prefix(5))
+      + Array(notes.prefix(4)) + recent + favorites
+    let day=DateFormatter()
+    day.calendar=Calendar(identifier:.gregorian);day.locale=Locale(identifier:"en_US_POSIX")
+    day.timeZone=zone;day.dateFormat="yyyy-MM-dd HH:mm"
+    var seen = Set<Int64>(), budget = 7800-preference.utf8.count
+    var saved = [(Int64,String)]()
+    var allowPrevious = question != nil
+    let lastID = recent.first?.id
+    for t in candidates where seen.insert(t.id).inserted {
+      guard t.canRecall, saved.count < 14 else {continue}
+      var data = ["时间":day.string(from:t.occurred)]
+      if t.kind == .report { data["类型"]="曾请求分析" }
+      else {
+        data[t.revised ? "用户更正" : t.pinned ? "用户标记" : t.kind == .note ? "用户记录" : "用户发言"] =
+          t.user.count<=420 ? t.user : String(t.user.prefix(200))+"〔中间省略〕"+String(t.user.suffix(200))
+      }
+      // A short quotation can resolve a pronoun, never substantiate a new claim.
+      if let answer=t.reply, t.id>Int64(watermark),t.feedback >= 0, !t.revised, allowPrevious,
+         t.id==lastID || (recent.prefix(3).contains(where:{$0.id==t.id}) && t.kind == .report) {
+        data["曾经的回复，仅供追问指代"]=String(answer.prefix(430))
+        allowPrevious=false
+      }
+      if t.feedback != 0 {data["用户反馈"]=t.feedback>0 ? "有帮助":"这次解读没帮助，重新分析"}
+      if t.kind == .report, data.count==2 { continue }
+      guard let bin=try? JSONSerialization.data(withJSONObject:data,options:[.sortedKeys,.withoutEscapingSlashes]),
+            bin.count <= budget, let text=String(data:bin,encoding:.utf8) else {continue}
+      budget-=bin.count; saved.append((t.id,text))
+    }
+    var rows=saved.sorted{$0.0<$1.0}.map{$0.1}
+    if !preference.isEmpty {rows.append(preference)}
+    return .init(transcript:rows.joined(separator:"\n"),events:diary)
+  }
+}

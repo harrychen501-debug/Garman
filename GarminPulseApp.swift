@@ -66,6 +66,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if PulseRuntime.isPreview { model.enablePreview() }
+        if model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview") {
+            renderPreviewOnly()
+            return
+        }
         model.onOpenSettings = { [weak self] _ in self?.showPopover() }
         model.onAppearanceChange = { [weak self] in self?.applyAppearance() }
         model.onShowMenu = { [weak self] in self?.showPopover() }
@@ -171,7 +175,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             return
         }
         let selected = model.menuVisibleMetrics
-        let presentation = MenuBarPresentation(readings: selected.prefix(5).map { .init(kind: $0, value: model.display($0)) },
+        let presentation = MenuBarPresentation(readings: selected.prefix(5).map { .init(kind: $0, value: model.menuReading($0)) },
             additionalCount: max(0, selected.count - 5), accessibilityText: model.menuAccessibilityText,
             dark: button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         guard presentation != lastMenuPresentation else { return }
@@ -204,6 +208,8 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
                 panel.contentSize=size
                 self.model.menuPopoverSize=size
             }
+        },onPin:{ [weak self] stay in
+            self?.popover?.behavior = stay ? .applicationDefined : .transient
         }))
         controller.dismissMenu = { [weak self] in self?.popover?.performClose(nil) }
         controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
@@ -218,6 +224,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         if NSApp.currentEvent?.type == .rightMouseUp, let button=statusItem?.button {
             popover?.performClose(nil)
             let menu=NSMenu()
+            let updates=menu.addItem(withTitle:model.updater.installable ? "查看可用更新…":"检查更新…",
+                                     action:#selector(showUpdates(_:)),keyEquivalent:"")
+            updates.target=self
+            menu.addItem(.separator())
             let quit=menu.addItem(withTitle:"退出 Garman",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
             quit.target=NSApp
             menu.popUp(positioning:nil,at:NSPoint(x:0,y:0),in:button)
@@ -225,6 +235,17 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         }
         if let popover, popover.isShown { popover.performClose(sender) }
         else { showPopover() }
+    }
+
+    @objc private func showUpdates(_ sender:Any?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else{return}
+            self.model.requestedUpdatePane=true
+            self.showPopover()
+            if !self.model.preview && !self.model.updater.installable {
+                Task { @MainActor [weak self] in await self?.model.updater.check() }
+            }
+        }
     }
 
     // AppKit can attach the status button several run-loop turns after launch.
@@ -290,6 +311,31 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         model.menuPopoverSize = popover.contentSize
     }
 
+    // Deterministic component snapshot for tests, including small displays.
+    // No status item, real identifiers, BLE session or outbound traffic.
+    private func renderPreviewOnly() {
+        model.menuPresented=true
+        model.requestedUpdatePane=CommandLine.arguments.contains("--update-showcase")
+        let controller=PulseMenuHostingController(rootView:CRTPanel(model:model,onDismiss:{}))
+        let size=controller.view.fittingSize
+        guard size.width>0,size.height>0 else { exit(4) }
+        let window=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:.borderless,backing:.buffered,defer:false)
+        window.appearance=NSAppearance(named:.darkAqua)
+        window.contentViewController=controller
+        controller.view.frame=NSRect(origin:.zero,size:size)
+        controller.view.layoutSubtreeIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [self,window,controller] in
+            let view=controller.view
+            view.frame=NSRect(origin:.zero,size:view.fittingSize)
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            model.menuPopoverSize=view.bounds.size
+            model.writeRuntimeState()
+            withExtendedLifetime(window) {captureShowcase(view)}
+            exit(0)
+        }
+    }
+
     private func captureShowcase(_ view: NSView) {
         guard model.preview, view.bounds.width > 0, view.bounds.height > 0,
               let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 3), pixelsHigh: Int(view.bounds.height * 3), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
@@ -308,116 +354,108 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 }
 
-/// A single template lets the menu bar tint both symbols and numbers, including
-/// when the item is selected. Keep the panel's original lamp artwork and font.
+// The icon and the digits are drawn together, in one coordinate system.
+// Five rows of 2 pt cells reduce total height while keeping each dot larger.
 private enum StatusDots {
-    static func icon(_ kind: MetricKind) -> [Int] {
-        let panel = Instrument.metricIcons
+    struct Glyph {
+        let width: Int
+        let rows: [Int]
+        init(_ width: Int, _ rows: [Int]) { self.width = width; self.rows = rows }
+    }
+    static let digits = [
+        [7,5,5,5,7], [2,6,2,2,7], [7,1,7,4,7], [7,1,7,1,7], [5,5,7,1,1],
+        [7,4,7,1,7], [7,4,7,5,7], [7,1,2,2,2], [7,5,7,5,7], [7,5,7,1,7]
+    ]
+    static func icon(_ kind: MetricKind) -> Glyph {
         let key = kind.rawValue.lowercased()
-        if key.contains("heartrate") { return panel[0] }
-        if key.contains("respiration") { return panel[1] }
-        if key.hasPrefix("hrv") { return panel[2] }
-        if key.contains("spo2") { return panel[3] }
-        if key.contains("bodybattery") {
-            return [0b111111110, 0b100000010, 0b101110011, 0b101110011,
-                    0b101110011, 0b100000010, 0b111111110]
-        }
-        if key.contains("stress") { return panel[5] }
-        if key.contains("step") { return [96,240,240,99,15,111,102,0,6] }
-        if key.contains("calories") { return [8,24,56,114,246,238,198,108,56] }
-        if key.contains("floor") { return [7,4,4,28,16,112,64,448,0] }
-        if key.contains("sleep") { return [28,48,96,96,98,51,31,14] }
-        if kind.group == .solar { return [16,130,56,68,325,68,56,130,16] }
+        if key.contains("heartrate") {return Glyph(5,[10,31,31,14,4])}
+        if key.contains("bodybattery") {return Glyph(5,[2,6,12,31,6,12,8])}
+        if key.contains("respiration") {return Glyph(7,[8,42,93,119,99])}
+        if key.hasPrefix("hrv") {return Glyph(7,[16,20,85,42,8])}
+        if key.contains("spo2") {return Glyph(5,[4,14,27,31,14])}
+        if key.contains("stress") {return Glyph(7,[28,34,69,73,8])}
+        if key.contains("step") {return Glyph(5,[24,27,3,16,1])}
+        if key.contains("calories") {return Glyph(5,[4,14,15,27,14])}
+        if key.contains("floor") {return Glyph(5,[1,3,7,15,31])}
+        if kind.group == .solar {return Glyph(5,[21,14,31,14,21])}
         switch key {
-        case "activetime", "daily.sedentaryseconds": return [56,16,125,130,146,154,130,124]
-        case "trainingreadiness": return [16,16,56,511,254,124,108,198,130]
-        case "daily.totaldistancemeters": return [0,0,68,130,511,130,68]
-        default: return [56,56,16,122,148,48,72,136,264]
+        case "activetime", "daily.dailystepgoal": return Glyph(5,[14,21,23,17,14])
+        case "trainingreadiness": return Glyph(5,[4,31,14,10,17])
+        case "daily.totaldistancemeters": return Glyph(7,[0,34,127,34,0])
+        case "sunlightminutes": return Glyph(5,[6,12,24,28,14])
+        default: return Glyph(5,[4,10,17,10,4])
         }
     }
-
-    // Reserve the normal range in advance. Receiving a first reading or
-    // crossing 99 → 100 must not shift the other metrics. Never truncate.
-    static func columns(_ kind: MetricKind) -> Int {
+    static func glyph(_ c:Character) -> Glyph {
+        if let n = c.wholeNumberValue,(0...9).contains(n) {return Glyph(3, digits[n])}
+        switch c {
+        case "—","–","−","-":return Glyph(3,[0,0,7,0,0])
+        case "+":return Glyph(3,[0,2,7,2,0])
+        case ".","٫":return Glyph(1,[0,0,0,0,1])
+        case ",","٬":return Glyph(1,[0,0,0,1,1])
+        case _ where c.isWhitespace:return Glyph(1,[0,0,0,0,0])
+        default:
+            let g = LampFont.glyph(c.utf16.first ?? 63, 8)
+            var rows=[Int]()
+            for off in stride(from:1,to:g.count-1,by:2) {
+                rows.append((Int(g[off]) << 8 | Int(g[off+1])) >> max(0,16-Int(g[0])))
+            }
+            while rows.last == 0 {rows.removeLast()}
+            while rows.first == 0 {rows.removeFirst()}
+            return Glyph(max(1,Int(g[0])-1), rows.map{$0 >> 1})
+        }
+    }
+    static func columns(_ kind:MetricKind)->Int {
+        let decimals=kind.definition.decimals
         switch kind.rawValue {
-        case "steps", "daily.dailyStepGoal": return 34
-        case "hrv", "calories": return 28
-        case "solarIntensity": return 34
-        case "daily.totalDistanceMeters": return 28
-        default: return 18 + (kind.definition.decimals == 0 ? 0 : 4 + 6 * (kind.definition.decimals - 1))
+        case "steps","daily.dailyStepGoal":return 25
+        case "hrv","calories","daily.totalDistanceMeters":return 21
+        default:return 11 + (decimals == 0 ? 0 : 2+4*decimals)
         }
     }
-
-    static func image(_ menu: MenuBarPresentation) -> NSImage {
-        var lamps = [CGPoint]()
-        var x = 0
-        func plot(_ rows: [Int], width: Int) {
-            for (j, row) in rows.enumerated() {
-                for i in 0..<width where row & (1 << (width-1-i)) != 0 {
-                    lamps.append(CGPoint(x: x+i, y: j + (9-rows.count)/2))
+    static func layout(_ menu:MenuBarPresentation)->(dots:[CGPoint],width:Int) {
+        var dots=[CGPoint](), x=0
+        func plot(_ g:Glyph){
+            for (j,row) in g.rows.enumerated() {
+                for i in 0..<g.width where row & (1 << (g.width-1-i)) != 0 {
+                    dots.append(CGPoint(x:x+i,y:j+(9-g.rows.count)/2))
                 }
             }
-            x += width
+            x+=g.width
         }
-        func number(_ value: String, minimum: Int) {
-            let text = value.isEmpty ? "—" : value
-            let font = text.contains(where: { $0.isLetter }) ? 10 : 12
-            let glyphs = text.map { character -> [UInt8] in
-                // Follow locale formatting, including comma/period and grouping.
-                let code: UInt16
-                if let digit = character.wholeNumberValue, (0...9).contains(digit) {
-                    code = UInt16(48 + digit)
-                } else if character.isWhitespace { code = 32 }
-                else if character == "−" { code = 45 }
-                else if character == "٫" { code = 46 }
-                else if character == "٬" { code = 44 }
-                else { code = character.utf16.first ?? 63 }
-                return LampFont.glyph(code, font)
-            }
-            let width = glyphs.reduce(0) { $0 + Int($1[0]) }
-            let extra = max(0, minimum - width)
-            x += min(1, extra / 2)
-            for g in glyphs {
-                for i in 1..<g.count where g[i] != 0 {
-                    for bit in 0..<8 where g[i] & (128 >> bit) != 0 {
-                        lamps.append(CGPoint(x: x + (i-1)%2*8 + bit, y: (i-1)/2 - (font == 12 ? 2 : 1)))
-                    }
-                }
-                x += Int(g[0])
-            }
-            x += extra - min(1, extra / 2)
+        func number(_ text:String,_ minimum:Int){
+            let glyphs=(text.isEmpty ? "—" : text).map(glyph)
+            let first=x
+            for (i,g) in glyphs.enumerated(){ if i>0 {x+=1};plot(g) }
+            x=max(first+minimum,x)
         }
         for item in menu.readings {
-            if x > 0 { x += 3 }
-            plot(icon(item.kind), width: 9)
-            x += 2
-            number(item.value, minimum: columns(item.kind))
+            if x>0 { x+=3 }
+            plot(icon(item.kind))
+            x+=2
+            number(item.value,columns(item.kind))
         }
-        if menu.additionalCount > 0 {
-            x += 2
-            number("+\(menu.additionalCount)", minimum: 0)
-        }
-        if x == 0 {
-            // The empty selection still has a clickable pulse trace.
-            plot([512,512,1280,1288,30999,144,160,64,64], width: 15)
-        }
-        let points = lamps
-        let pitch: CGFloat = 1.5
-        let size = NSSize(width: ceil(CGFloat(x) * pitch), height: 18)
-        let image = NSImage(size: size, flipped: false) { rect in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            let dots = CGMutablePath()
-            for p in points {
-                let dot = CGRect(x: rect.minX + p.x*pitch, y: rect.minY + 2 + (8-p.y)*pitch,
-                                 width: pitch, height: pitch)
-                dots.addEllipse(in: dot.insetBy(dx: 0.06, dy: 0.06))
+        if menu.additionalCount>0 {x+=2;number("+\(menu.additionalCount)",0)}
+        if x==0 {plot(Glyph(9,[32,40,427,20,4]))}
+        return (dots,x)
+    }
+    static func image(_ menu: MenuBarPresentation) -> NSImage {
+        let grid=layout(menu)
+        let pitch:CGFloat=2
+        let diameter:CGFloat=1.78
+        let image=NSImage(size:NSSize(width:CGFloat(grid.width)*pitch,height:9*pitch),flipped:false){ rect in
+            guard let ctx=NSGraphicsContext.current?.cgContext else{return false}
+            let path=CGMutablePath()
+            for p in grid.dots {
+                let box=CGRect(x:rect.minX+p.x*pitch,y:rect.minY+(8-p.y)*pitch,width:pitch,height:pitch)
+                let margin=(pitch-diameter)/2
+                path.addEllipse(in:box.insetBy(dx:margin,dy:margin))
             }
             ctx.setFillColor(NSColor.black.cgColor)
-            ctx.addPath(dots)
-            ctx.fillPath()
+            ctx.addPath(path);ctx.fillPath()
             return true
         }
-        image.isTemplate = true
+        image.isTemplate=true
         return image
     }
 }

@@ -5,8 +5,11 @@ import Darwin
 /// No background analysis. Only a user action can launch the CLI.
 @MainActor final class GarmeanAnalysis: ObservableObject {
     @Published private(set) var busy = false
-    @Published private(set) var text = ""
-    @Published private(set) var error = ""
+    var onResult: ((String,Bool)->Void)?
+    var onStage: ((String)->Void)?
+    @Published private(set) var text = "" { didSet { if !text.isEmpty {onResult?(text,true)} } }
+    @Published private(set) var error = "" { didSet { if !error.isEmpty {onResult?(error,false)} } }
+    private var review = false
 
     private var process: Process?
     private var timeout: Task<Void, Never>?
@@ -33,19 +36,20 @@ import Darwin
     private var preparedZone:TimeZone?
 
     /// Only a button action can enter here. The review button never starts Codex.
-    func run(_ model:AppModel,inspectOnly:Bool=false,mode:InstrumentDemo = .resting,online:Bool=true,question raw:String?=nil) {
+    func run(_ model:AppModel,inspectOnly:Bool=false,mode:InstrumentDemo = .resting,online:Bool=true,question raw:String?=nil,
+             recall:ConversationRecall = .init(),review:Bool=false,conversational:Bool=false,memoryExcluding:Int64?=nil) {
         guard !busy else {return}
-        error="";text="";packet=nil
+        error="";text="";packet=nil;self.review=review
         let question=raw.flatMap(AnalysisPacket.cleanQuestion)
         guard raw == nil || question != nil else {
-            error="请输入 1 到 200 字的问题。";return
+            error="请输入 1 到 1200 字。";return
         }
         let instructions:String
         do { instructions=try AnalysisPacket.loadInstructions() }
         catch {self.error="无法读取随应用打包的分析提示词。";return}
         if model.preview {
             packet=mode.evidence(connected:online,instructions:instructions)
-            packet?.question=question
+            packet?.question=question;packet?.conversation=recall.transcript;packet?.conversational=conversational
             if !inspectOnly {sendPrepared(model,mode:mode,online:online)}
             return
         }
@@ -58,7 +62,7 @@ import Darwin
         let token=UUID()
         request=token
         let hrv=model.liveVariability(at:now)
-        var live=LiveSnapshot(connected:model.bluetooth.isConnected,variability:hrv.value,recentHRV:hrv.recent)
+        var live=LiveSnapshot(connected:model.bluetooth.isConnected,variability:hrv.value,extended:hrv.extended,recentHRV:hrv.recent)
         var recent=[(String,Date,Double)]()
         if let since=model.bluetooth.connectedSince,live.connected,model.bluetooth.bandArchiveID==device {
             for key in Instrument.ids + ["intensityMinutes"] {
@@ -78,7 +82,12 @@ import Darwin
             for (key,date,value) in recent {archive.add(key,at:date,value:value,recovered:false)}
             for (key,item) in live.values {archive.add(key,at:item.date,value:item.value,recovered:false)}
             try Task.checkCancellation()
-            return PersonalAnalysis.make(archive,live:live,instructions:instructions,question:question)
+            var context=recall
+            if let id=memoryExcluding {
+                context=try ConversationStore(root:root,device:device).recall(question:question,excluding:id,at:now,zone:zone)
+                try Task.checkCancellation()
+            }
+            return PersonalAnalysis.make(archive,live:live,instructions:instructions,question:question,recall:context,conversational:conversational)
         }
         reader=Task { @MainActor [weak self,weak model] in
             let result=await withTaskCancellationHandler(operation:{await work.result},onCancel:{work.cancel()})
@@ -106,7 +115,7 @@ import Darwin
             text=packet.question.map {mode.reply(to:$0,connected:online)} ?? mode.answer(connected:online)
             return
         }
-        guard packet.hasEvidence else {
+        guard packet.ready else {
             error=packet.question == nil ? "今天尚无有效样本。历史不能代替当前读数，未发送摘要。" : "没有可用的手环记录，未发送问题。"
             return
         }
@@ -121,6 +130,7 @@ import Darwin
 
     private func start(_ packet: AnalysisPacket, model: AppModel) {
         guard let cli=Self.executable else {error="未找到 Codex CLI，请安装并登录后重试。";return}
+        onStage?(packet.reviewDraft == nil ? "正在结合手环记录分析…" : "正在核对时间和结论…")
         do {
             let job=try CodexSummaryJob(executable:cli,packet:packet)
             let output=job.answer
@@ -130,7 +140,7 @@ import Darwin
                     guard let self,self.process === finished else {return}
                     self.timeout?.cancel();self.timeout=nil;self.process=nil;self.busy=false
                     guard let result else {
-                        self.error="分析未完成，请检查网络、Codex CLI 版本和登录状态。";return
+                        self.error=packet.reviewDraft == nil ? "分析未完成，请检查网络和 Codex 登录状态。" : "这次复核中断了，可以重试。";return
                     }
                     guard let model, self.preparedFor==model.bluetooth.reviewArchiveID,
                           self.preparedHistory==model.localHistoryGeneration,
@@ -138,11 +148,27 @@ import Darwin
                           !model.isMaintainingLocalStorage,!model.isClearingReadingHistory else {
                         self.error="手环或本机记录已更改，请重新分析。";return
                     }
-                    if let reading=DailyObservations.filter(result) {
-                        self.text=reading
-                    } else {
-                        self.error="这段时间没有新的发现。"
+                    guard packet.valid(at:Date()),self.preparedLink==model.bluetooth.connectedSince,
+                          self.preparedOnline==model.bluetooth.isConnected else {
+                        self.error="手环连接或时间已变化，用新数据重试。";return
                     }
+                    guard !AnalysisPacket.isInternal(result) else {
+                        self.error="回答没通过复核，请重试。";return
+                    }
+                    guard let reading=DailyObservations.filter(result) else {
+                        self.error="这段时间没有新的发现。";return
+                    }
+                    if self.review && packet.shouldReview(reading) {
+                        guard reading.utf8.count<=16384, packet.valid(at:Date()) else {
+                            self.error="这次分析用时过长或内容太多，请重新发送。";return
+                        }
+                        self.start(packet.reviewing(reading),model:model)
+                        return
+                    }
+                    guard !self.review || packet.passesScreen(reading) else {
+                        self.error="回答没通过复核，请重试。";return
+                    }
+                    self.text=reading
                 }
             }
             try job.start()

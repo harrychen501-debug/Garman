@@ -172,12 +172,12 @@ struct DayReview: Sendable {
   }
   var hasData: Bool {
     // Preserve compatibility with old records without counting hidden-only days.
-    func included(_ key: String) -> Bool { key != "pushes" && key != "fitPushes" }
+    func included(_ key: String) -> Bool { key != "pushes" && key != "fitPushes" && key != "rmssd60" }
     return !naps.isEmpty || tracks.keys.contains(where: included) || last.keys.contains(where: included)
       || !sleep.isEmpty || !activities.isEmpty
   }
   private static let ranges: [String: ClosedRange<Double>] = [
-    "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766,
+    "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766, "rmssd60": 0.00001...512,
     "spo2": 1...100, "bodyBattery": 0...100, "stress": 0...100,
   ]
   private static let counters: [String: ClosedRange<Double>] = [
@@ -204,7 +204,7 @@ struct DayReview: Sendable {
     let minute = Int(date.timeIntervalSince(window.start) / 60)
     let point = Reading(date: date, value: value, recovered: recovered)
     if let range = Self.ranges[id] {
-      guard range.contains(value), !(id == "hrv" && recovered) else { return }
+      guard range.contains(value), !((id == "hrv" || id == "rmssd60") && recovered) else { return }
       if let old = tracks[id]?.points[minute], !point.supersedes(old) { return }
       tracks[id, default: Track()].points[minute] = point
     } else if let range = Self.fileTracks[id] {

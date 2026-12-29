@@ -154,7 +154,7 @@ struct Instrument: Sendable {
   mutating func panel(
     values: [String], plots: [[Int: Double]], connected: Bool, demo: Bool,
     tab: Int, variability: LiveHRV.Display, extra: [Int] = [], battery: Int? = nil,
-    charging: Bool = false,
+    charging: Bool = false, batteryTime: String? = nil,
     date: ReviewWindow = DayReview.example.window, mode: String? = nil, update: Bool = false
   ) {
     header(connected: connected, demo: demo, battery: battery, charging: charging)
@@ -171,6 +171,9 @@ struct Instrument: Sendable {
       leading(title, edge + 14, y, 9)
       if i == 2 && connected && !demo && !variability.badge.isEmpty {
         leading(variability.badge, edge + 37, y + 2, 10, 8)
+      }
+      if i == 4,connected,let stamp=batteryTime,!values[i].isEmpty {
+        leading(stamp,edge+59,y+2,10,8)
       }
       let value = i == 2 ? (connected ? variability.number : "--") : values[i]
       inlineReading(

@@ -11,16 +11,22 @@ struct LiveHRV: Sendable {
     var coverage: Double? = nil
     var pairs: Int? = nil
   }
+  struct Extended: Sendable {
+    let reading: Reading
+    let minutes: Int
+  }
   struct Display: Sendable {
     var value: Reading?
+    var extended: Extended?
     var plot = [Int: Double]()
-    // Rolling one-minute snapshots stay in the selected transport, never on disk.
+    // The live plot and recent trace always stay in the selected transport.
     var recent = [Int: Reading]()
-    var number: String { DayReview.number(value?.value) }
+    var number: String { DayReview.number(value?.value ?? extended?.reading.value) }
     var statusText = "等待手环发送逐搏间期。"
     var badge = ""
     var spoken: String {
-      value == nil ? "HRV " + statusText : "HRV " + number + " 毫秒"
+      if let extended {return "近" + String(extended.minutes) + "分钟 HRV " + number + " 毫秒"}
+      return value == nil ? "HRV " + statusText : "HRV " + number + " 毫秒"
     }
   }
   private struct Interval: Sendable {
@@ -68,6 +74,41 @@ struct LiveHRV: Sendable {
     let validEdge: Bool
   }
   private var timed = [Timed]()
+  // A distinct, explicitly labelled longer sample for intermittently transmitted
+  // beat pairs. It never enters the 60 s trend, baseline, or minute history.
+  private var extendedPairs = [Timed]()
+  private var extended: Extended?
+
+  private mutating func updateExtended(_ point:Timed, since:Date) {
+    extended=nil
+    extendedPairs.append(point)
+    let floor=point.ticks-3*Self.span
+    while extendedPairs.count>2 && extendedPairs[1].ticks<=floor {extendedPairs.removeFirst()}
+    guard extendedPairs.count<=720,let origin=extendedPairs.first else {
+      extendedPairs=[point];return
+    }
+    guard point.ticks-origin.ticks>=2*Self.span,point.at.timeIntervalSince(since)>=120 else{return}
+    for minutes in 2...3 {
+      let span=Int64(minutes)*Self.span,cutoff=point.ticks-span
+      guard origin.ticks<=cutoff else{continue}
+      var sum=0.0,count=0,covered:Int64=0,previous=cutoff,largestGap:Int64=0
+      var latest:Date?, recent=0, varied=false
+      for (a,b) in zip(extendedPairs,extendedPairs.dropFirst()) where b.ticks>cutoff && b.validEdge {
+        let start=max(a.ticks,cutoff)
+        largestGap=max(largestGap,start-previous)
+        covered+=b.ticks-start
+        sum+=(b.rr-a.rr)*(b.rr-a.rr)
+        count+=1
+        if b.ticks>point.ticks-Self.span {recent+=1;varied = varied || b.rr != a.rr}
+        previous=b.ticks;latest=b.at
+      }
+      let fraction=Double(covered)/Double(span)
+      guard let last=latest,count>=60,recent>=20,varied,fraction>=0.5,largestGap<=15*4096,
+            point.ticks-previous<=8*4096,sum>0 else{continue}
+      extended=Extended(reading:.init(at:last,value:sqrt(sum/Double(count)),coverage:fraction,pairs:count),minutes:minutes)
+      break
+    }
+  }
   private var usable = 0
   private var fraction = 0.0
   private var timedBreaks = 0
@@ -76,7 +117,7 @@ struct LiveHRV: Sendable {
   private mutating func observeTimed(_ rr: Double, _ word: UInt32, _ date: Date) {
     func first() -> Timed { Timed(at: date, word: word, ticks: 0, rr: rr, validEdge: false) }
     guard let last = timed.last else {
-      timed = [first()]
+      timed = [first()]; extendedPairs = timed
       return
     }
     current = nil
@@ -85,7 +126,7 @@ struct LiveHRV: Sendable {
     let arrival = date.timeIntervalSince(last.at)
     guard delta > 0, delta <= Self.span, arrival >= 0, abs(dt - arrival) <= 2.5 else {
       invalidate("手环计时中断")
-      timed = [first()]
+      timed = [first()]; extendedPairs = timed
       return
     }
     // A skipped beat consumes window time but never contributes a difference.
@@ -107,14 +148,16 @@ struct LiveHRV: Sendable {
     let drift = date.timeIntervalSince(timed[0].at) - Double(end - timed[0].ticks) / 4096
     if drift > 1.25 && drift <= 2.5 && !waitingForClock && timed.count <= 240 {
       waitingForClock = true
+      extended=nil;extendedPairs.append(point)
       return
     }
     waitingForClock = false
     guard timed.count <= 240, let base = timed.first, abs(drift) <= 1.25 else {
       invalidate("设备计时与接收时长不一致")
-      timed = [first()]
+      timed = [first()]; extendedPairs = timed
       return
     }
+    updateExtended(point,since:link ?? date)
     elapsed = min(60_000, Double(end - base.ticks) / 4.096)
     guard base.ticks <= cutoff else { return }
     var covered: Int64 = 0
@@ -140,6 +183,7 @@ struct LiveHRV: Sendable {
   mutating func invalidate(_ reason: String = "逐搏数据中断") {
     samples.removeAll(keepingCapacity: true)
     timed.removeAll(keepingCapacity: true)
+    extendedPairs.removeAll(keepingCapacity:true);extended=nil
     usable = 0
     fraction = 0
     waitingForClock = false
@@ -294,11 +338,17 @@ struct LiveHRV: Sendable {
     return (lastReset.isEmpty ? "" : lastReset + "。") + progress
   }
 
-  fileprivate func diagnostics(valid: Bool) -> [String: Any] {
+  // Only newly computed, device-timed one-minute results are eligible
+  // for future like-for-like comparisons. Never sample the display fallback.
+  fileprivate func verified(at stamp:Date)->Reading? {
+    guard let current, current.at==stamp,current.coverage != nil,current.pairs != nil else {return nil}
+    return current
+  }
+  fileprivate func diagnostics(valid: Bool, minutes:Int = 0) -> [String: Any] {
     [
       "packets": packets, "supportedPackets": supported, "arrivalGaps": gaps,
       "longestSeconds": longestSeconds, "timedGaps": timedBreaks, "pairs": usable,
-      "coverage": fraction, "lastResetReason": lastReset, "resetCounts": resets, "valid": valid,
+      "coverage": fraction, "lastResetReason": lastReset, "resetCounts": resets, "valid": valid, "extendedMinutes": minutes, "displayAvailable":valid || minutes > 0,
     ]
   }
 
@@ -324,7 +374,15 @@ struct LiveHRV: Sendable {
     for p in trace.values where p.at <= now {
       if let c = grid.column(p.at) { answer.plot[c] = p.value }
     }
-    if answer.value == nil {
+    if answer.value == nil, let candidate=extended, !waitingForClock,
+       (0...8).contains(now.timeIntervalSince(candidate.reading.at)) {
+      answer.extended=candidate
+      answer.badge="近" + String(candidate.minutes) + "分"
+      let pairs=candidate.reading.pairs ?? 0
+      let ratio=Int((candidate.reading.coverage ?? 0)*100)
+      answer.statusText=answer.badge+"钟内用 "+String(pairs)+" 对相邻心跳间隔计算，覆盖 "+String(ratio)+"%。点线只画完整的一分钟读数。"
+    }
+    if answer.value == nil && answer.extended == nil {
       if progress(at: now) < 0 || waitingForClock {
         answer.badge = "等待"
       } else if elapsed < Self.duration {
@@ -354,6 +412,10 @@ struct LiveHRVStreams: Sendable {
       counter: source == .multiLink ? counter : nil)
   }
 
+  func verified(at stamp:Date)->LiveHRV.Reading? {
+    meters[.multiLink]?.verified(at:stamp)
+  }
+
   func display(at now: Date, device: String, since: Date, calendar: Calendar = .current)
     -> LiveHRV.Display
   {
@@ -365,7 +427,7 @@ struct LiveHRVStreams: Sendable {
       }
       let candidate = meter.display(at: now, device: device, since: since, calendar: calendar)
       // Keep the value, tooltip and every dot on the same transport.
-      let score = candidate.value == nil ? meter.progress(at: now) : Double.infinity
+      let score = candidate.value != nil ? Double.infinity : candidate.extended != nil ? 1_000_000 : meter.progress(at:now)
       if score > progress {
         chosen = candidate
         progress = score
@@ -383,9 +445,8 @@ struct LiveHRVStreams: Sendable {
         result[source.rawValue] = LiveHRV().diagnostics(valid: false)
         continue
       }
-      let valid =
-        meter.display(at: now, device: device, since: since, calendar: calendar).value != nil
-      result[source.rawValue] = meter.diagnostics(valid: valid)
+      let display = meter.display(at: now, device: device, since: since, calendar: calendar)
+      result[source.rawValue] = meter.diagnostics(valid: display.value != nil,minutes:display.extended?.minutes ?? 0)
     }
     return result
   }

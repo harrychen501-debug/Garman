@@ -20,7 +20,7 @@ extension Instrument {
     }
     return data
   }
-  fileprivate static func bitmap(_ cells: [UInt8], width: Int, transparent: Bool = false) -> CGImage
+  static func bitmap(_ cells: [UInt8], width: Int, transparent: Bool = false) -> CGImage
   {
     let w = width * 3
     let h = cells.count / width * 3
@@ -47,36 +47,6 @@ extension Instrument {
   }
   fileprivate var image: Image {
     Image(decorative: Self.bitmap(pixels, width: 352), scale: 2).interpolation(.none)
-  }
-}
-
-private struct ActionKey: ButtonStyle {
-  var index: Int
-  var hovering: Bool
-  func makeBody(configuration: Configuration) -> some View {
-    let state: Instrument.KeyState = configuration.isPressed ? .down : hovering ? .hover : .idle
-    return Self.art[index][state]!.interpolation(.none).contentShape(Rectangle())
-  }
-  private static let art: [[Instrument.KeyState: Image]] = Instrument.actionColumns.indices.map { i in
-    Dictionary(uniqueKeysWithValues: Instrument.KeyState.allCases.map { state in
-      let strip = Instrument.actionPixels(i, state: state)
-      let bitmap = Instrument.bitmap(strip, width: Instrument.actionColumns[i].count)
-      return (state, Image(decorative: bitmap, scale: 2))
-    })
-  }
-}
-
-private struct LampReport: View, Equatable {
-  let text: String
-  var body: some View {
-    let lines = PanelNotes.rows(text)
-    return ScrollView {
-      LazyVStack(spacing: 0) {
-        ForEach(lines.indices, id: \.self) { i in
-          PanelNotes.render([lines[i]]).image.accessibilityLabel(lines[i].text)
-        }
-      }.padding(.bottom, 9)
-    }.id(text)
   }
 }
 
@@ -503,16 +473,13 @@ private struct ReviewSnapshot {
   @ObservedObject var model: AppModel
   @ObservedObject private var band: WatchBluetooth
   @ObservedObject private var updater: PulseUpdater
-  @StateObject private var analysis = GarmeanAnalysis()
-  @State private var copiedReport = false
+  @StateObject private var chat = ConversationModel()
+  @State private var focusedChat = false
+  @State private var pinned = false
+  let onPin:(Bool)->Void
   let onDismiss: () -> Void
   let onSize: (CGSize) -> Void
   @State private var tab: Int
-  @State private var hoveringKey: Int?
-  @StateObject private var inquiry = GarmeanAnalysis()
-  @State private var draft = ""
-  @State private var sentQuestion = ""
-  @FocusState private var writingQuestion: Bool
   @State private var disconnected = false
   @State private var mode = InstrumentDemo.resting
   @State private var step = StepFeedback()
@@ -524,14 +491,23 @@ private struct ReviewSnapshot {
   @GestureState private var sliding: CGFloat = 0
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   init(
-    model: AppModel, onDismiss: @escaping () -> Void, onSize: @escaping (CGSize) -> Void = { _ in }
+    model: AppModel, onDismiss: @escaping () -> Void, onSize: @escaping (CGSize) -> Void = { _ in }, onPin:@escaping (Bool)->Void = {_ in}
   ) {
     self.model = model
     band = model.bluetooth
     updater = model.updater
     self.onDismiss = onDismiss
     self.onSize = onSize
+    self.onPin = onPin
     _tab = State(initialValue: !model.preview && !model.bluetooth.hasSavedWatch ? 2 : -1)
+    if model.preview && PulseRuntime.isDevelopmentBuild {
+      let args=CommandLine.arguments
+      _focusedChat=State(initialValue:args.contains("--expanded-showcase"))
+      _yesterday=State(initialValue:args.contains("--history-showcase"))
+      _disconnected=State(initialValue:args.contains("--offline-showcase"))
+      _mode=State(initialValue:args.contains("--active-showcase") ? .moving : args.contains("--missing-showcase") ? .missing : args.contains("--change-showcase") ? .change : .resting)
+      if args.contains("--link-showcase") {_tab=State(initialValue:2)}
+    }
   }
 
   private var linked: Bool { model.preview ? !disconnected : band.isConnected }
@@ -611,6 +587,7 @@ private struct ReviewSnapshot {
     guard linked else { return nil }
     if model.preview { return i < mode.values.count ? Double(mode.values[i]) : nil }
     guard let k = MetricKind(rawValue: Instrument.ids[i]) else { return nil }
+    if k == .bodyBattery {return model.energyReading(at:Date())?.value}
     guard let value = reading(k)?.value else { return nil }
     if i == 8 && (!(0...1440).contains(value) || value.rounded() != value) { return nil }
     return value
@@ -670,11 +647,16 @@ private struct ReviewSnapshot {
     }
     return CGFloat(Instrument.height + (extra.isEmpty ? 0 : 57)) * 1.5
   }
-  private var availableHeight: CGFloat { max(460, (NSScreen.main?.visibleFrame.height ?? 850) - 36) }
+  private var availableHeight: CGFloat {
+    if model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview") {
+      return CommandLine.arguments.contains("--compact-showcase") ? 692 : 860
+    }
+    return max(460, (NSScreen.main?.visibleFrame.height ?? 850) - 36)
+  }
   private var drawerHeight: CGFloat {
     guard tab >= 0 else { return 0 }
     let extraRoom = availableHeight - screenHeight
-    let expanded = tab == 1 || (tab == 2 && linked && !model.preview)
+    let expanded = tab == 2 && linked && !model.preview
     return expanded ? min(236, max(182, extraRoom)) : min(180, max(116, extraRoom))
   }
   private var panelHeight: CGFloat {
@@ -707,6 +689,10 @@ private struct ReviewSnapshot {
     return Image(decorative: Instrument.bitmap(Array(grid.pixels[a..<b]), width: 352), scale: 2)
       .interpolation(.none)
   }
+  private func bodyBatteryTime(_ now:Date) -> String? {
+    guard let sample=model.energyReading(at:now),sample.showTime else{return nil}
+    return sample.stamp.formatted(.dateTime.hour(.twoDigits(amPM:.omitted)).minute(.twoDigits).locale(Locale(identifier:"en_GB")))
+  }
   private func todayFace() -> some View {
     let t = Date()
     var grid = Instrument(Instrument.height + (extra.isEmpty ? 0 : 57))
@@ -718,7 +704,7 @@ private struct ReviewSnapshot {
     grid.panel(
       values: values, plots: (0..<6).map { $0 == 2 ? [:] : samples($0, t) }, connected: linked,
       demo: model.preview,
-      tab: tab, variability: variability, extra: extra, battery: battery, date: date,
+      tab: tab, variability: variability, extra: extra, battery: battery, batteryTime: bodyBatteryTime(t), date: date,
       mode: model.preview ? mode.label : nil, update: hasUpdate)
     let spoken = (Instrument.visible + extra).filter { !values[$0].isEmpty }.map {
       Instrument.labels[$0] + values[$0] + Instrument.units[$0]
@@ -789,14 +775,16 @@ private struct ReviewSnapshot {
       InstrumentDemo(rawValue: (mode.rawValue + 1) % InstrumentDemo.allCases.count) ?? .resting
     demoStep = linked && mode == .resting && next == .moving ? Date() : nil
     mode = next
-    resetInquiry()
-    if tab == 0 { analysis.run(model, mode: next, online: linked) }
+    chat.activate(model,mode:next,online:linked)
   }
   private func explanation(_ i: Int) -> String {
     let units = ["次/分", "次/分", "毫秒", "%", "%", "%"]
     let bounds = Instrument.trendRanges[i]
     let trend = "最近 15 分钟，每约 11 秒落一个点。图上固定范围 \(bounds.lowerBound)–\(bounds.upperBound)\(units[i])，超出时贴边显示。"
     guard linked else { return "手环已断开。"+trend }
+    if i == 4, let time=bodyBatteryTime(Date()) {
+      return "手环在 " + time + " 发来这个电量。两次更新有时会隔半小时以上。"+trend
+    }
     if i == 2 {
       let detail = model.preview ? "演示数据。" : model.liveVariability(at: Date()).statusText
       return detail + "\n" + trend
@@ -855,138 +843,29 @@ private struct ReviewSnapshot {
 
   private func choose(_ i: Int) {
     if i == 4 {
-      analysis.cancel()
+      chat.cancel()
       onDismiss()
       model.onQuit?()
       return
     }
-    if yesterday && i != 2 { return }
-    if i == 0 && inquiry.busy { tab = 1; return }
-    if i == 1 && analysis.busy { tab = 0; return }
-    if tab == i {
-      tab = -1
-      return
-    }
-    tab = i
-    if i == 0 && !analysis.busy {
-      analysis.run(model, mode: mode, online: linked)
-    }
-  }
-  @ViewBuilder private var footer: some View {
-    if yesterday {
-      boardLegend().frame(width: 528, height: 37.5)
-    } else {
-      todayFooter
-    }
+    guard i==2 || (i==3 && !yesterday) else {return}
+    tab=tab==i ? -1:i
   }
   private func boardLegend() -> some View {
     var grid = Instrument(YesterdayBoard.footerHeight)
     grid.boardKey(at: 0)
     return grid.image.accessibilityLabel("日内青色为直连，黄色为补录，白色为最后一笔")
   }
-  private var todayFooter: some View {
-    HStack(spacing: 9) {
-      ForEach(0..<2, id: \.self) { index in
-        let name = Instrument.actionTitles[index]
-        Button(name) { choose(index) }
-          .buttonStyle(ActionKey(index: index, hovering: hoveringKey == index))
-          .onHover { hovering in
-            if hovering { hoveringKey = index } else if hoveringKey == index { hoveringKey = nil }
-          }
-          .help(model.preview ? name + " · 演示" : index == 0
-            ? "一键分析 · 发送本机统计摘要，可能由云端模型处理" : "输入问题，发送时附上本机手环摘要")
-          .accessibilityLabel(name)
-      }
-    }
-    .padding(.top, CGFloat(Instrument.keyRows.lowerBound) * 1.5)
-    .frame(width: 528, height: 55.5, alignment: .top)
-  }
-  private func resetInquiry() {
-    inquiry.reset()
-    draft = ""
-    sentQuestion = ""
-  }
-  private func ask() {
-    guard tab == 1, !inquiry.busy, !analysis.busy,
-      let question = AnalysisPacket.cleanQuestion(draft) else { return }
-    sentQuestion = question
-    writingQuestion = false
-    inquiry.run(model, mode: mode, online: linked, question: question)
-  }
-  private var inquiryPanel: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      HStack(spacing: 9) {
-        TextField("例如，昨晚的 HRV 和平时比怎么样？", text: $draft)
-          .font(.system(size: 14)).textFieldStyle(.plain)
-          .padding(.horizontal, 10).frame(height: 36)
-          .background(Color.mint.opacity(0.07))
-          .overlay(Rectangle().stroke(Color.mint.opacity(writingQuestion ? 0.85 : 0.4)))
-          .focused($writingQuestion).disabled(inquiry.busy)
-          .accessibilityLabel("询问手环数据")
-          .onSubmit { ask() }
-        if inquiry.busy {
-          Button("取消") { inquiry.cancel(); sentQuestion = ""; writingQuestion = true }
-            .frame(width: 68)
-        } else {
-          Button("发送") { ask() }
-            .buttonStyle(.borderedProminent).controlSize(.large)
-            .disabled(AnalysisPacket.cleanQuestion(draft) == nil || analysis.busy)
-        }
-      }.padding(.horizontal, 22)
-      HStack(spacing: 6) {
-        Text(model.preview ? "模拟问答 · 不联网" : "仅发送本次问题和手环摘要给 Codex，可能由云端处理")
-        Spacer()
-        Text("\(draft.count)/200").monospacedDigit()
-          .foregroundStyle(draft.count > 200 ? Color.orange : Color.secondary)
-      }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 22)
-      if inquiry.busy {
-        Text(inquiry.preparing ? "正在整理本机记录…" : "正在根据手环记录回答…")
-          .padding(.horizontal, 22)
-      } else if !inquiry.error.isEmpty {
-        LampReport(text: inquiry.error).equatable()
-      } else if !inquiry.text.isEmpty {
-        LampReport(text: "你问　" + sentQuestion + "\n" + inquiry.text).equatable()
-      } else {
-        Text("可以问心率变化、睡眠或这周的活动。每次提问独立回答。")
-          .font(.system(size: 14)).foregroundStyle(.mint).padding(.horizontal, 22)
-      }
-      Spacer(minLength: 0)
-    }
-    .onAppear { if !inquiry.busy { writingQuestion = true } }
-  }
-  private var readingReport: Bool {
-    tab == 0 && !analysis.busy && analysis.error.isEmpty && analysis.text.count > 180
-  }
   private var bar: some View {
     var grid = Instrument(25)
-    grid.drawerBar(tab, demo: model.preview)
-    if readingReport {
-      grid.label(copiedReport ? "已复制" : "复制全文", 247, 8, 7)
-    }
-    return ZStack(alignment: .topLeading) {
+    grid.drawerBar(tab, demo:model.preview)
+    return ZStack(alignment:.topLeading) {
       grid.image.accessibilityLabel(Instrument.headings[tab])
-      if readingReport {
-        hit(copiedReport ? "已复制" : "复制全文", 237, 0, 58, 25) {
-          let pasteboard = NSPasteboard.general
-          pasteboard.clearContents()
-          copiedReport = pasteboard.setString(analysis.text, forType: .string)
-        }
-        .task(id: copiedReport) {
-          guard copiedReport else { return }
-          try? await Task.sleep(nanoseconds: 1_500_000_000)
-          if !Task.isCancelled { copiedReport = false }
-        }
-        .onDisappear { copiedReport = false }
-      }
-      hit("收起", 295, 0, 57, 25) { tab = -1 }
-    }.frame(width: 528, height: 37.5)
-  }
-  private var reportText: String {
-    if !analysis.error.isEmpty { return analysis.error }
-    return analysis.text
+      hit("收起",295,0,57,25) {tab = -1}
+    }.frame(width:528,height:37.5)
   }
   private var previewControls: some View {
-    let text = tab == 2 ? (linked ? "CIRQA 已连接" : "CIRQA 已断开") : "DEMO · 更新已停用"
+    let text = tab == 2 ? (linked ? "CIRQA 已连接" : "CIRQA 已断开") : "Garman " + updater.displayVersion + " · 演示模式已停用更新"
     return ScrollView {
       VStack(spacing: 0) {
         if !text.isEmpty { PanelNotes.render(PanelNotes.rows(text)).image.accessibilityLabel(text) }
@@ -995,8 +874,7 @@ private struct ReviewSnapshot {
           Button {
             disconnected.toggle()
             demoStep = nil
-            resetInquiry()
-            analysis.reset()
+            chat.activate(model,mode:mode,online:linked)
           } label: {
             PanelNotes.render(PanelNotes.rows(label)).image.contentShape(Rectangle())
           }.buttonStyle(.plain).accessibilityLabel(label)
@@ -1007,21 +885,7 @@ private struct ReviewSnapshot {
   private var drawer: some View {
     VStack(alignment: .leading, spacing: 0) {
       bar
-      if tab == 0 {
-        if analysis.busy {
-          HStack {
-            Text(analysis.preparing ? "正在整理本机记录…" : "正在对照你的活动与恢复记录…")
-            Button("取消") {
-              analysis.cancel()
-              tab = -1
-            }
-          }.padding(.horizontal, 22)
-        } else {
-          LampReport(text: reportText).equatable()
-        }
-      } else if tab == 1 {
-        inquiryPanel
-      } else if model.preview {
+      if model.preview {
         previewControls
       } else {
         ScrollView {
@@ -1063,13 +927,15 @@ private struct ReviewSnapshot {
         }
       }
     } else if tab == 3 {
-      Text(updater.displayVersion + "  " + updater.status)
+      Text("Garman " + updater.displayVersion + "  ·  " + updater.status)
       if let progress = updater.downloadProgress {
         ProgressView(value: progress)
         Button("取消") { updater.cancelDownload() }
       } else if updater.available && updater.installable {
+        if model.hasActiveFileOperations {Text("正在处理手环记录，完成后即可更新。").foregroundStyle(.mint)}
+        if chat.busy {Text("回答完成后即可更新。").foregroundStyle(.mint)}
         Button("确认下载并重启更新") { Task { await updater.installConfirmed() } }
-          .disabled(updater.isInstalling || model.hasActiveFileOperations)
+          .disabled(updater.isInstalling || updater.isChecking || model.hasActiveFileOperations || chat.busy)
       } else {
         Button("重新检查") { Task { await updater.check() } }.disabled(
           updater.isChecking || updater.isInstalling)
@@ -1077,36 +943,37 @@ private struct ReviewSnapshot {
     }
   }
   private func resetScope() {
-    resetInquiry()
-    analysis.reset()
     step = StepFeedback()
-    if tab == 0 { tab = -1 }
+    chat.activate(model,mode:mode,online:linked)
   }
-  private var layout: some View {
-    VStack(spacing: 0) {
-      header()
-      pages
-      footer
-    }
+  private var focusMode:Bool {focusedChat && !yesterday && tab<0}
+  private var chartSpace:CGFloat {
+    if focusMode {return 54}
+    return yesterday ? panelHeight : panelHeight-55.5
+  }
+  private var conversationHeight: CGFloat {
+    min(focusMode ? 866:356, max(274,availableHeight-chartSpace))
+  }
+  private var conversation:some View {
+    ConversationPane(chat:chat, model:model, mode:mode, online:linked,
+                     expanded:$focusedChat, pinned:$pinned, onPin:onPin)
+      .frame(width:528,height:conversationHeight)
   }
   var body: some View {
     let available = availableHeight
-    let base = panelHeight
-    let space = drawerHeight
+    let base = chartSpace
+    let space = tab>=0 ? drawerHeight : yesterday ? 0 : conversationHeight
     let natural = CGSize(width: 528, height: base + space)
     let scale = min(1, available / natural.height)
     let size = CGSize(
       width: (natural.width * scale).rounded(.up), height: (natural.height * scale).rounded(.up))
     let pending = request
     VStack(spacing: 0) {
-      // Reuse the waiting panel's height so the popover stays anchored when the report arrives.
-      if readingReport {
-        header()
-        drawer.frame(width: 528, height: natural.height - 54, alignment: .topLeading)
-      } else {
-        layout
-        if tab >= 0 { drawer.frame(width: 528, height: space, alignment: .topLeading) }
-      }
+      header()
+      if !focusMode { pages }
+      if yesterday { boardLegend().frame(width:528,height:37.5) }
+      if tab >= 0 { drawer.frame(width:528,height:space,alignment:.topLeading) }
+      else if !yesterday { conversation }
     }
     .frame(width: natural.width, height: natural.height)
     .background(Color(red: 5 / 255, green: 12 / 255, blue: 14 / 255))
@@ -1116,28 +983,36 @@ private struct ReviewSnapshot {
     .onAppear {
       now = Date()
       onSize(size)
+      chat.activate(model,mode:mode,online:linked)
       observeSteps()
     }
-    .onChange(of: tab) { _, selected in if selected != 1 { writingQuestion = false } }
+    .onChange(of: model.preview) { _, _ in resetScope() }
     .onChange(of: size) { _, s in onSize(s) }
-    .onChange(of: hasUpdate) { _, available in
-      if !available && tab == 3 && !updater.isInstalling { tab = -1 }
+    .onChange(of: model.requestedUpdatePane,initial:true) { _, requested in
+      guard requested else{return}
+      yesterday=false
+      tab=3
+      model.requestedUpdatePane=false
     }
     .onChange(of: model.menuPresented) { _, shown in
       now = Date()
-      if !shown { step = StepFeedback(); writingQuestion = false } else {
+      if !shown { step = StepFeedback() } else {
         observeSteps()
-        if tab == 1 && !inquiry.busy { writingQuestion = true }
+        chat.activate(model,mode:mode,online:linked)
       }
     }
     .onChange(of: model.metrics[.steps]?.timestamp) { _, _ in observeSteps() }
     .onChange(of: band.reviewArchiveID) { _, _ in resetScope() }
     .onChange(of: band.connectedSince) { _, _ in resetScope() }
-    .onChange(of: model.localHistoryGeneration) { _, _ in resetScope() }
+    .onChange(of: model.localHistoryGeneration) { _, _ in chat.cancel();resetScope() }
     .onChange(of: date) { _, _ in resetScope() }
     .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { t in
       if model.menuPresented && !model.preview { now = t }
     }
+    .onReceive(Timer.publish(every: 90, on: .main, in: .common).autoconnect()) { _ in
+      if model.menuPresented && !yesterday && tab<0 {chat.suggest(model,mode:mode,online:linked)}
+    }
+    .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in chat.cancel() }
     .task(id: pending) { await load(pending) }
   }
 }

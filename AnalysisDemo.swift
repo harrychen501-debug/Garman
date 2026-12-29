@@ -220,7 +220,7 @@ extension InstrumentDemo {
         let ms = DayReview.number(value.value) + " ms"
         if self == .moving { return "走动时心跳加快，间隔往往更整齐，HRV 暂时下降很常见。你现在是 " + ms + "，适合和上次走路时比。" }
         let context = self == .change ? "你今早走动很少，心跳却比平常快。昨晚睡得也比平时差，可能还没缓过来。" : "你这会儿走动很少，心率和呼吸都接近平常。"
-        return context + "最近一分钟的 HRV 是 " + ms + "。同样安静时，HRV 在你平常范围里偏高，通常说明身体比较放松。"
+        return context + "最近一分钟的 HRV 是 " + ms + "，说的是每两次心跳之间的间隔变了多少。如果同样安静时它比你平常略高，通常表示身体比较放松。走起来以后它往往会降下来。"
       }
       return self == .change
         ? "你昨晚恢复得比平时差一些。夜间 HRV 从 48 ms 降到 35 ms，今天一早的静息心率也比平时高。"
@@ -238,15 +238,15 @@ extension InstrumentDemo {
     if topic.contains("呼吸") { return (self == .moving ? "刚才走动时，呼吸和心率一起加快。" : self == .change ? "这会儿走动很少，呼吸和心率却都比平常这个时间快。" : "呼吸和你平常早上差不多，现在是 15.2 brpm。") }
     if topic.contains("电量") {
       if topic.contains("算") { return "手环根据心跳间隔的变化、身体压力、睡眠和活动来估算还剩多少精力。走动多时通常会消耗，安静休息时也可能慢慢补回来。" }
-      if self == .change { return "早上还没怎么走动，电量就只剩 23%，比你平常这个时间低得多。昨晚睡得也比平时差，今天可以把费力的事往后放。" }
-      return self == .moving ? "刚才走动时，电量从 79% 降到 62%，大部分消耗集中在最后几分钟。" : "你早上走的路比平时多，电量还有 76%，跟平常这个时间差不多。"
+      if self == .change { return "今早的电量低，主要线索在昨晚。你睡着时心跳比平常快，今早还没怎么走动，电量就已经很低了。更像是夜里没恢复好。" }
+      return self == .moving ? "刚才走动时，电量从 79% 降到 62%，大部分消耗集中在最后几分钟。" : "你早上走的路比平时多，电量还有 76%，跟平常这个时间差不多。步数反映走了多少，走得快慢和中间歇了多久也会影响消耗。"
     }
     if topic.contains("压力") {
-      return values[5].isEmpty ? "当前没有压力读数。" : (self == .change ? "你走动很少，身体压力却比平常这个时间高，心跳也更快。" : "今天早上身体压力是 28%，和往常差不多。")
+      return values[5].isEmpty ? "当前没有压力读数。" : (self == .change ? "刚才走动很少，身体压力却一直偏高，睡着时心跳也偏快。这个变化在今早走路之前就出现了。" : "你这会儿的压力是 28%，跟平时差不多。虽然今早走得多，刚才走动少的时候身体也放松了些。")
     }
     if topic.contains("心率") || topic.contains("心跳") {
       if topic.contains("静息") { return self == .change ? "今天的静息心率为 63 bpm。" : "今天的静息心率为 55 bpm。" }
-      return (self == .moving ? "刚才走动时，心率升到 124 bpm，呼吸也加快了，最后五分钟最明显。" : self == .change ? "最近走动很少，心率却有 88 bpm，比平时快，今天的静息心率也偏高。" : "现在心率 72 bpm。最近走动很少，心率和呼吸都跟平常这个时间差不多。")
+      return (self == .moving ? "刚才走动时，心率升到 124 bpm，呼吸也加快了，最后五分钟最明显。" : self == .change ? "你这会儿没怎么走动，心跳却比平时快。昨晚睡着时就有这个变化，更像是休息后还没缓过来。" : "现在心率 72 bpm。最近走动很少，心率和呼吸都跟平常这个时间差不多。")
     }
     return "演示数据支持询问心率、睡眠、HRV、步数、压力、血氧、呼吸和身体电量。"
   }
@@ -254,16 +254,16 @@ extension InstrumentDemo {
   func answer(connected: Bool) -> String {
     // Each scene has a different morning but shares yesterday's two walks
     // and the same 56 complete days in simulatedRecords(connected:).
-    let prefix = connected ? "" : "断开前的记录\\n\\n"
+    let prefix = connected ? "" : "断开前的记录\n\n"
     switch self {
     case .resting:
-      return prefix + "你早上走得比平时多，最近一刻钟却只增加了几十步。心率和呼吸都在你平时这个时间的范围。如果你刚走完一段路坐下来，身体已经慢下来了，按原计划安排上午就好。"
+      return prefix + "你现在更像是走了一段路，已经停下来歇了一会儿。今早的步数比平时多，但最近一刻钟只走了几十步，心跳和呼吸都和平时一样，电量也没比往常低。这段路走下来，身体似乎没多费劲。"
     case .moving:
-      return prefix + "你这会儿很像在走路。十三分钟多了 698 步，心率和呼吸一起加快，变化主要集中在最后五分钟。\\n\\n如果你正赶路，快到目的地时放慢脚步，留几分钟缓和。"
+      return prefix + "刚才心跳加快，很可能和走路有关。步数在增加，呼吸也跟着加快，电量主要是在最后几分钟掉的。如果你刚才加快了脚步，那几分钟可能是这段路最费劲的时候。"
     case .change:
-      return prefix + "你这会儿走动很少，心率却高于平时。更值得留意的是，这个变化昨晚就有了线索。\\n\\n夜间 HRV 从 48 ms 降到 35 ms，今天的静息心率比过去四周的中位数高 9 bpm。两项变化加在一起，今天早晨的恢复表现比平时弱一些。\\n\\n如果你今天原本打算快走，开头几分钟先用能轻松说话的速度走。"
+      return prefix + "今天上午可能比平时更容易累。你还没怎么走动，心跳就比往常快，电量也明显偏低。\n\n夜间 HRV 从 48 ms 降到 35 ms，今早的静息心率也偏高。变化从昨晚就开始了，更像是睡了一夜还没完全缓过来。\n\n如果今天打算快走，先从能轻松说话的速度开始。"
     case .missing:
-      return prefix + "九点半前你已经走了不少路。随后有记录的九分钟里，平均心率约为 73 bpm，和你平常这个时间接近。"
+      return prefix + "九点半前你已经走了不少路。到九点四十最后一次记录时，心率和平常这个时间差不多，那段路带来的负担似乎没有持续。"
     }
   }
 }

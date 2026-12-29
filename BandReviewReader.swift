@@ -62,6 +62,54 @@ extension ReviewArchive {
     return result
   }
 
+  /// After a restart, only a recently measured battery reading from the
+  /// confirmed band may be shown with its original time. Read bounded journal
+  /// tails, off the main actor. Never restore a heart rate or an HRV this way.
+  static func recentBattery(root:URL,device:String,now:Date,zone:TimeZone = .current) -> DayReview.Reading? {
+    guard let unit=UInt32(device),unit>0,String(unit)==device else{return nil}
+    let folder=root.resolvingSymlinksInPath().appendingPathComponent("Telemetry",isDirectory:true)
+    guard folder.standardizedFileURL.path==folder.resolvingSymlinksInPath().standardizedFileURL.path else{return nil}
+    let window=ReviewWindow(containing:now,timeZone:zone)
+    let dates=[now,now.addingTimeInterval(-3600)].map{window.display($0,format:"yyyy-MM-dd")}
+    let name=Data("bodyBattery".utf8)
+    var result:DayReview.Reading?
+    var clock=JournalClock()
+    for date in Set(dates) {
+      if Task.isCancelled {return nil}
+      let url=folder.appendingPathComponent(date+".jsonl")
+      guard let props=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
+            props.isRegularFile==true,props.isSymbolicLink != true,
+            let file=try? FileHandle(forReadingFrom:url) else {continue}
+      defer {try? file.close()}
+      guard let length=try? file.seekToEnd(),length>0 else{continue}
+      let cap=UInt64(8*1024*1024)
+      do {
+        try file.seek(toOffset:length>cap ? length-cap:0)
+        guard let bytes=try file.read(upToCount:Int(min(length,cap))) else {continue}
+        var end=bytes.endIndex
+        while end>bytes.startIndex {
+          if Task.isCancelled {return nil}
+          let separator=bytes[..<end].lastIndex(of:10)
+          let start=separator.map{$0+1} ?? bytes.startIndex
+          let line=bytes[start..<end]
+          end=separator ?? bytes.startIndex
+          if separator==nil && length>cap {break}
+          guard !line.isEmpty,line.count<=32_768,line.range(of:name) != nil,
+                let obj=(try? JSONSerialization.jsonObject(with:line)) as? [String:Any],
+                obj["device"] as? String==device,obj["origin"] as? String=="watch",
+                obj["kind"] as? String=="bodyBattery",obj["timestampIsMeasurement"] as? Bool != false,
+                let value=obj["value"] as? NSNumber,CFGetTypeID(value) != CFBooleanGetTypeID(),
+                (0...100).contains(value.doubleValue),
+                let time=obj["timestamp"] as? String,let instant=clock.date(time),
+                (0...3600).contains(now.timeIntervalSince(instant)),
+                result==nil || result!.date<instant else{continue}
+          result=DayReview.Reading(date:instant,value:value.doubleValue,recovered:false)
+        }
+      } catch {continue}
+    }
+    return result
+  }
+
   /// Read once and bound lines. Untagged rows from old versions cannot be
   /// safely attributed to the paired device, even if a single band is nearby.
   private mutating func readJournal(_ url: URL, device: String) throws {
@@ -78,7 +126,8 @@ extension ReviewArchive {
         invalidRows = true
         return
       }
-      guard obj["origin"] as? String == "watch", obj["timestampIsMeasurement"] as? Bool != false
+      let derived=(obj["kind"] as? String == "rmssd60")
+      guard obj["origin"] as? String == (derived ? "garman":"watch"), obj["timestampIsMeasurement"] as? Bool != false
       else { return }
       guard let owner = obj["device"] as? String else {
         excludedLegacy = true

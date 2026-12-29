@@ -184,6 +184,7 @@ final class AppModel: ObservableObject {
     var isClearingReadingHistory = false
     var lastControlRequest = ""
     @Published var menuPresented = false
+    @Published var requestedUpdatePane = false
     var menuPopoverSize = CGSize.zero
 
     init() {
@@ -233,6 +234,9 @@ final class AppModel: ObservableObject {
                   self.bluetooth.isConnected,let start=self.bluetooth.connectedSince,
                   let device=self.bluetooth.bandArchiveID else {return}
             self.beatMeter.observe(value,bytes:bytes,source:source,at:date,device:device,since:start,counter:counter)
+            if source == .multiLink,let verified=self.beatMeter.verified(at:date) {
+                self.journal.appendVerifiedMinute(verified,device:device)
+            }
         }
         journal.onEvent = { [weak self] event in Task { @MainActor in
             guard let self else { return }
@@ -413,9 +417,48 @@ final class AppModel: ObservableObject {
         guard !preview, force || Date().timeIntervalSince(lastWidgetBuild) >= 30 else { return }
         lastWidgetBuild = Date(); widgetPublisher.publish(widgetSnapshot(), force: force)
     }
+    private var batterySource:String?
+    private func resumeBattery(device:String,since:Date,hasFresh:Bool) {
+        guard batterySource != device,!isMaintainingLocalStorage,!isClearingReadingHistory else{return}
+        batterySource=device
+        if hasFresh {return}
+        let root=AppPaths.root,now=Date(),generation=localHistoryGeneration
+        Task { @MainActor [weak self] in
+            let previous=await Task.detached(priority:.utility) {
+                ReviewArchive.recentBattery(root:root,device:device,now:now)
+            }.value
+            guard let self, self.batterySource==device,self.localHistoryGeneration==generation,
+                  !self.preview,!self.isClearingReadingHistory,!self.isMaintainingLocalStorage else{return}
+            guard self.bluetooth.bandArchiveID==device,self.bluetooth.isConnected,
+                  self.bluetooth.connectedSince==since else {
+                self.batterySource=nil;return
+            }
+            guard let previous,previous.date<since,
+                  self.energyReading(at:Date()).map({$0.stamp>=previous.date}) != true else{return}
+            self.panelTrail.record("bodyBattery",value:previous.value,at:previous.date,device:device)
+            self.objectWillChange.send()
+        }
+    }
+    func energyReading(at now:Date) -> PanelTrail.Energy? {
+        guard !preview,bluetooth.isConnected,!isClearingReadingHistory else{return nil}
+        return panelTrail.energy(metrics[.bodyBattery],device:bluetooth.bandArchiveID,
+                                 since:bluetooth.connectedSince,now:now,unavailable:metricNotes[.bodyBattery] != nil)
+    }
+    func menuReading(_ kind:MetricKind) -> String {
+        if kind.rawValue == "hrv" { return liveVariability(at: Date()).number }
+        if kind == .bodyBattery,!preview {
+            guard let p=energyReading(at:Date()) else{return "—"}
+            return DayReview.number(p.value)
+        }
+        return display(kind)
+    }
     var menuAccessibilityText: String {
         let readings = menuVisibleMetrics.prefix(5).map { kind in
-            "\(kind.title): \(display(kind)) \(kind.unit)"
+            if kind.rawValue == "hrv" {return liveVariability(at:Date()).spoken}
+            if kind == .bodyBattery,let p=energyReading(at:Date()),p.showTime {
+                return "身体电量 \(menuReading(kind))%（\(p.stamp.formatted(date:.omitted,time:.shortened))）"
+            }
+            return "\(kind.title): \(menuReading(kind)) \(kind.unit)"
         }.joined(separator: "; ")
         return readings.isEmpty ? "Garman" : "Garman · " + readings
     }
@@ -455,6 +498,7 @@ final class AppModel: ObservableObject {
         if isClearingReadingHistory { if !preview { journal.append(sample, device: bluetooth.bandArchiveID) }; return }
         if !preview, sample.origin == .watch, sample.timestampIsMeasurement != false,
            let id=bluetooth.bandArchiveID,let since=bluetooth.connectedSince,sample.timestamp>=since {
+            resumeBattery(device:id,since:since,hasFresh:sample.kind == .bodyBattery)
             panelTrail.record(sample.kind.rawValue,value:sample.value,at:sample.timestamp,device:id)
         }
         var points = history[sample.kind] ?? []; points.append(sample)

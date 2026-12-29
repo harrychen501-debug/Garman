@@ -70,7 +70,7 @@ final class TelemetryJournal {
     private let directory: URL
     private let write: (Data, URL) throws -> Void
     private var lastSaved: [String: Date] = [:]
-    private var pending: [(MetricSample, Data)] = []
+    private var pending: [(Date, Data)] = []
     private var attempts = 0
     private var scheduled = false
     private var dropped = 0
@@ -92,16 +92,27 @@ final class TelemetryJournal {
         // Latest MCP values live in AppModel.metrics. Cloud history has its own
         // account-scoped caches; the local journal reader consumes watch rows only.
         guard sample.origin == .watch, !sample.kind.isDeviceStatus, sample.value.isFinite else { return }
+        enqueue(.init(kind:sample.kind.rawValue,value:sample.value,timestamp:sample.timestamp,
+                      device:device,timestampIsMeasurement:sample.timestampIsMeasurement,origin:"watch"),
+                spacing:1)
+    }
+    func appendVerifiedMinute(_ reading:LiveHRV.Reading, device:String) {
+        guard let unit=UInt32(device),unit>0,String(unit)==device,
+              let coverage=reading.coverage, (0.8...1).contains(coverage),
+              let pairs=reading.pairs,pairs>=30,reading.value.isFinite,reading.value>0 else{return}
+        enqueue(.init(kind:"rmssd60",value:reading.value,timestamp:reading.at,
+                      device:device,timestampIsMeasurement:true,origin:"garman"),spacing:60)
+    }
+    private func enqueue(_ record:JournalRecord,spacing:TimeInterval) {
         queue.async { [self] in
-            let identity = (device ?? "") + "|" + sample.kind.rawValue
-            if let previous = lastSaved[identity], sample.timestamp.timeIntervalSince(previous) < 1 { return }
-            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
-            let record = JournalRecord(kind: sample.kind.rawValue, value: sample.value, timestamp: sample.timestamp, device: device, timestampIsMeasurement:sample.timestampIsMeasurement)
+            let identity = (record.device ?? "") + "|" + record.kind
+            if let previous=lastSaved[identity],record.timestamp.timeIntervalSince(previous)<spacing {return}
+            let encoder=JSONEncoder();encoder.dateEncodingStrategy = .iso8601
             guard var bytes = try? encoder.encode(record) else { onEvent?(.failed(pending.count + 1)); return }
             bytes.append(0x0A)
             guard pending.count < 4096 else { dropped += 1; onEvent?(.failed(pending.count + dropped)); return }
-            lastSaved[identity] = sample.timestamp
-            pending.append((sample, bytes))
+            lastSaved[identity] = record.timestamp
+            pending.append((record.timestamp, bytes))
             if attempts < 3 && !scheduled { flush() }
         }
     }
@@ -111,7 +122,7 @@ final class TelemetryJournal {
         let timestamp: Date
         let device: String?
         let timestampIsMeasurement: Bool?
-        let origin = "watch"
+        let origin: String
     }
     func retry() { queue.async { [self] in attempts = 0; if !scheduled { flush() } } }
     /// Serializes history maintenance with writes, including today's open journal.
@@ -134,7 +145,7 @@ final class TelemetryJournal {
     private func flush() {
         while let item = pending.first {
             let formatter = DateFormatter(); formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.calendar = Calendar(identifier: .gregorian); formatter.dateFormat = "yyyy-MM-dd"
-            let file = directory.appendingPathComponent(formatter.string(from: item.0.timestamp) + ".jsonl")
+            let file = directory.appendingPathComponent(formatter.string(from: item.0) + ".jsonl")
             do { try write(item.1, file); pending.removeFirst(); attempts = 0; onEvent?(.saved(Date())) }
             catch {
                 attempts += 1; onEvent?(.failed(pending.count + dropped))

@@ -13,7 +13,7 @@ struct CodexSummaryJob {
   ) throws {
     let fm = FileManager.default
     let data = Data(packet.input.utf8)
-    guard packet.hasEvidence, !packet.instructions.isEmpty, !data.isEmpty, data.count <= 131072 else {
+    guard packet.ready, !packet.instructions.isEmpty, !data.isEmpty, data.count <= 131072 else {
       throw CocoaError(.fileReadTooLarge)
     }
     let dir = temporary.appendingPathComponent("Garmean-\(UUID().uuidString)", isDirectory: true)
