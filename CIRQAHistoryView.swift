@@ -244,6 +244,8 @@ private struct BandFITSummary {
     private var breathRange = SampleRange()
     private(set) var timed = [BandTimedSample]()
     var collectReview = false
+    private(set) var profile:ProfileBasics?
+    private(set) var weights=[Date:Double]()
     private(set) var recordedSessions = [DayReview.Activity]()
     private(set) var fitnessSamples=[FitnessSample]()
     private(set) var recordedNaps = [BandNap]()
@@ -470,6 +472,15 @@ private struct BandFITSummary {
         }
         if t >= 0x10000000 && t <= cutoff { last = max(last ?? 0, t) }
         switch message {
+        case 3:
+            // A snapshot in a dated activity. Never retain identifiers or the
+            // profile name. FIT invalid sentinels have already been removed.
+            if collectReview {profile=ProfileBasics.decodeBand(row)}
+        case 30:
+            if collectReview,let stamp=row[253],stamp>=0x10000000,stamp<=cutoff,
+               let raw=row[0],(200...45_000).contains(raw) {
+                weights[Date(timeIntervalSince1970:Double(stamp)+631065600)]=Double(raw)/100
+            }
         case 18: sessions += 1; sport = row[5]; elapsed = row[8]
         case 27: plans += 1
         case 55:
@@ -691,6 +702,12 @@ extension ReviewArchive {
             guard let data=try? Data(contentsOf:file.url,options:.mappedIfSafe),
                   reader.decode(Array(data),during:start...end) else {failedFiles+=1;continue}
             guard reader.type != 5 else {continue}
+            if reader.type==4,let stamp=reader.created,let value=reader.profile {
+                let at=Date(timeIntervalSince1970:Double(stamp)+631065600)
+                if at<=now && at>=start && at<=end && at>(profileFromBand?.stamp ?? .distantPast) {
+                    profileFromBand=DatedBasics(stamp:at,value:value)
+                }
+            }
             if file.type==72 || reader.type==72 {
                 for sample in reader.fitnessSamples {add(sample)}
                 continue
@@ -702,5 +719,15 @@ extension ReviewArchive {
             for session in reader.recordedSessions {add(session)}
             for nap in reader.recordedNaps {add(nap)}
         }
+    }
+}
+
+enum ProfileScaleFIT {
+    static func decode(_ data:Data,now:Date)->[Date:Double] {
+        guard !data.isEmpty,data.count<=16*1024*1024 else{return [:]}
+        var summary=BandFITSummary(type:0)
+        summary.collectReview=true
+        guard summary.decode(Array(data)),summary.type==9 else{return [:]}
+        return summary.weights.filter{$0.key<=now}
     }
 }

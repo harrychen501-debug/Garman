@@ -89,7 +89,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     @Published var showAllDevices = false { didSet { publishNearby() } }
     private(set) var archiveRegion: GarminRegion = .china
     @Published var autoReconnect = AppPreferences.shared.object(forKey: "watchAutoReconnect") as? Bool ?? true {
-        didSet { AppPreferences.shared.set(autoReconnect, forKey: "watchAutoReconnect"); if !autoReconnect { reconnectTask?.cancel(); recoveryTarget = nil } }
+        didSet { AppPreferences.shared.set(autoReconnect, forKey: "watchAutoReconnect"); if !autoReconnect { reconnectTask?.cancel(); recoveryTarget = nil; cancelRecovery() } }
     }
     @Published var connectsOnLaunch = AppPreferences.shared.bool(forKey: "watchConnectOnLaunch") {
         didSet { AppPreferences.shared.set(connectsOnLaunch, forKey: "watchConnectOnLaunch") }
@@ -341,6 +341,8 @@ final class WatchBluetooth: NSObject, ObservableObject {
         canOpenInstalledWatchFace = ciqTX != nil && ciqRX != nil
     }
 
+    private var linkPolicy = BandLinkPolicy()
+    private var recoveryID: UUID?
     private var central: CBCentralManager?
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var discovery = WatchDiscoveryStore()
@@ -392,6 +394,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
 
     func beginPairing() {
+        cancelRecovery()
         reconnectTask?.cancel(); reconnectTask = nil; connectTimeout?.cancel(); reconnectAttempt = 0
         connectRequested = false; recoveryTarget = nil
         let old = selected; selected = nil
@@ -468,6 +471,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
 
     func connect(_ id: UUID) {
+        if recoveryID != nil || (selected != nil && selected?.identifier != id) { cancelRecovery() }
         initialize(); stopScan(); reconnectTask?.cancel()
         guard let central, central.state == .poweredOn else { status = "请先开启并授权蓝牙"; return }
         guard let peripheral = peripherals[id] ?? central.retrievePeripherals(withIdentifiers: [id]).first else {
@@ -495,6 +499,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
 
     func reconnectSaved() {
+        if recoveryID != nil { return }
         guard let value = AppPreferences.shared.string(forKey: "watchIdentifier"), let id = UUID(uuidString: value) else {
             onLog?("尚未读取到已保存的手表选择，请扫描连接")
             return
@@ -515,20 +520,91 @@ final class WatchBluetooth: NSObject, ObservableObject {
         reconnectSaved()
     }
 
+    var dataState: BandLinkPolicy.State {
+        linkPolicy.state(at: Date(), connected: isConnected, connecting: isConnecting, lastSample: lastLiveSampleAt)
+    }
+    var dataStatus: String {
+        switch dataState {
+        case .opening: return "正在连接手环"
+        case .waiting: return "已连蓝牙，等待数据"
+        case .retrying: return "正在重新连接手环"
+        case .quiet: return "暂时没有新数据"
+        case .receiving: return "正在接收手环数据"
+        case .offline: return status
+        }
+    }
+    private var linkBusy: Bool {
+        isTransferringFiles || alarmBusy || watchFaceBusy || watchFaceOpenBusy || connectIQInstallBusy || connectIQSettingsBusy
+    }
+    private var originalBand: Bool {
+        guard let id = selected?.identifier,
+              let value = AppPreferences.shared.string(forKey: "cirqaReviewBand")?.split(separator:"|"),
+              value.count == 2, UUID(uuidString: String(value[0])) == id, let unit = UInt32(value[1]), unit > 0
+        else { return false }
+        return id.uuidString == AppPreferences.shared.string(forKey:"watchIdentifier")
+    }
+    private var unanswered: Bool {
+        isConnected && !linkBusy && !protocolReady && !canSyncFiles && bandArchiveID == nil && sessionStarted &&
+            liveSampleCount == 0 && lastLiveSampleAt == nil && registeredMetrics.isEmpty && selected?.state == .connected
+    }
+    func mayRetryLink(at date: Date) -> Bool {
+        unanswered && linkPolicy.silent(at: date, saved: originalBand, idle: true)
+    }
+    private func cancelRecovery() {
+        if recoveryID != nil { connectRequested = false; status = "已断开连接" }
+        recoveryID = nil
+        linkPolicy.reset()
+    }
+
+    /// Waiting for a response is different from waiting for a pairing prompt.
+    /// Rebuild our own CoreBluetooth session only on a silent, known peripheral.
+    func maintainLink(at date: Date, manual: Bool = false) {
+        if let id = recoveryID {
+            guard connectRequested, id.uuidString == AppPreferences.shared.string(forKey:"watchIdentifier") else {
+                cancelRecovery(); return
+            }
+            guard linkPolicy.resume(at: date) else { return }
+            recoveryID = nil
+            status = "正在重新连接手环"
+            initialize()
+            return
+        }
+        guard isConnected, connectRequested, central?.state == .poweredOn, let peripheral = selected else { return }
+        if autoReconnect && linkPolicy.stalledAfterWake(at: date, last: lastLiveSampleAt, busy: linkBusy) {
+            onLog?("唤醒后手环仍未发来新数据，正在恢复连接")
+            central?.cancelPeripheralConnection(peripheral)
+            return
+        }
+        guard unanswered, linkPolicy.begin(at: date, saved: originalBand, idle: true,
+                                          automatic: autoReconnect, manual: manual) else { return }
+        recoveryID = peripheral.identifier
+        connectTimeout?.cancel(); reconnectTask?.cancel()
+        recoveryTarget = nil; pendingScan = false
+        stopScan()
+        peripheral.delegate = nil
+        central?.delegate = nil
+        central?.cancelPeripheralConnection(peripheral)
+        session?.disconnected(); session = nil
+        selected = nil; peripherals.removeAll(); central = nil
+        clearConnectionData(); gatt.removeAll(); subscribed.removeAll()
+        status = "正在重新连接手环"
+        transferStatus = "还没收到数据，正在重试"
+        onLog?(transferStatus)
+    }
+
     func resumeAfterWake() {
+        guard recoveryID == nil else {return}
         switch ConnectionStartupPolicy.afterWake(activated: sessionActivated, requested: connectRequested,
                                                  automatic: autoReconnect, connected: isConnected, connecting: isConnecting) {
         case .none: return
         case .reconnect: reconnectSaved()
-        case .restartTransport:
-            // A pre-sleep connected flag cannot prove that GFDI subscriptions survived.
-            // Keep user intent; the existing disconnect callback schedules recovery.
-            if let selected { central?.cancelPeripheralConnection(selected) }
-            else { reconnectSaved() }
+        case .checkStream:
+            linkPolicy.woke(at: Date(), last: lastLiveSampleAt)
         }
     }
 
     func disconnect() {
+        cancelRecovery()
         connectRequested = false; isConnecting = false; connectTimeout?.cancel()
         reconnectTask?.cancel(); reconnectTask = nil
         if let selected { central?.cancelPeripheralConnection(selected) }
@@ -702,6 +778,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
             selected.setNotifyValue(true, for: newRX)
         }
         canSyncFiles = false
+        linkPolicy.registered(at: Date())
         engine.connected(accountGUID: accountGUID)
         engine.replayPendingFiles()
     }
@@ -750,7 +827,10 @@ final class WatchBluetooth: NSObject, ObservableObject {
         case WatchUUID.realtimeStress:
             kind = .stress; parse = MetricPacketParser.garminStress; source = "Garmin 实时压力"
         default:
-            if characteristic.uuid == rx?.uuid { session?.receive(data) }
+            if characteristic.uuid == rx?.uuid {
+                if !data.isEmpty && !linkPolicy.answered { linkPolicy.received() }
+                session?.receive(data)
+            }
             return
         }
         do {
@@ -773,6 +853,7 @@ extension WatchBluetooth: CBPeripheralDelegate {}
 
 extension WatchBluetooth {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === self.central else {return}
         switch central.state {
         case .poweredOn:
             bluetoothStatus = "蓝牙已开启"
@@ -791,6 +872,7 @@ extension WatchBluetooth {
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard central === self.central else {return}
         let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? peripheral.name ?? "未命名设备"
         let services = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let hasHeart = services.contains(WatchUUID.heartService)
@@ -806,8 +888,10 @@ extension WatchBluetooth {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central === self.central else {return}
         guard peripheral.identifier == selected?.identifier else { return }
         connectTimeout?.cancel(); isConnecting = false
+        linkPolicy.opened()
         connectedSince=Date()
         reconnectAttempt = 0; isConnected = true; status = "已连接 \(connectedName)"
         gatt.removeAll(); availableMetrics.removeAll(); registeredMetrics.removeAll(); subscribed.removeAll(); canSyncFiles = false; protocolReady = false; liveSampleCount = 0; lastLiveSampleAt = nil
@@ -818,6 +902,7 @@ extension WatchBluetooth {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard central === self.central else {return}
         guard peripheral.identifier == selected?.identifier else { return }
         connectTimeout?.cancel(); isConnecting = false
         isConnected = false; status = "连接失败：\(error?.localizedDescription ?? "未知错误")"
@@ -825,6 +910,7 @@ extension WatchBluetooth {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard central === self.central else {return}
         guard peripheral.identifier == selected?.identifier else { return }
         connectTimeout?.cancel(); isConnecting = false
         session?.disconnected(); session = nil; clearConnectionData()

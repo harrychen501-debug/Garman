@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import Darwin
 
-/// No background analysis. Only a user action can launch the CLI.
+/// Interactive requests. Automatic evaluations have their own opt-in and scope.
 @MainActor final class GarmeanAnalysis: ObservableObject {
     @Published private(set) var busy = false
     var onResult: ((String,Bool)->Void)?
@@ -25,6 +25,7 @@ import Darwin
         return paths.first(where: { fm.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
 
+    static var automaticExecutable:URL? {executable}
     @Published private(set) var packet:AnalysisPacket?
     @Published private(set) var preparing=false
     private var reader:Task<Void,Never>?
@@ -59,6 +60,7 @@ import Darwin
         }
         let now=Date(),root=AppPaths.root,zone=TimeZone.current
         let generation=model.localHistoryGeneration,link=model.bluetooth.connectedSince
+        let travel=model.currentTrip(now)
         let token=UUID()
         request=token
         let hrv=model.liveVariability(at:now)
@@ -84,7 +86,14 @@ import Darwin
             try Task.checkCancellation()
             var context=recall
             if let id=memoryExcluding {
-                context=try ConversationStore(root:root,device:device).recall(question:question,excluding:id,at:now,zone:zone)
+                let local=try ConversationStore(root:root,device:device)
+                context=try local.recall(question:question,excluding:id,at:now,zone:zone)
+                let facts=try local.facts()
+                archive.dismissedSleep=facts.dismissedSleep ?? []
+                if try local.isRecallEnabled() {
+                    if facts.share {archive.confirmedSleep=facts.sleep ?? [:]}
+                    if facts.usesPlaces==true,let travel {context.profile.append(travel.background+"只在能帮助解释用户问题时提及。")}
+                }
                 try Task.checkCancellation()
             }
             return PersonalAnalysis.make(archive,live:live,instructions:instructions,question:question,recall:context,conversational:conversational)

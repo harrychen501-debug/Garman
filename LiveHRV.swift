@@ -14,6 +14,7 @@ struct LiveHRV: Sendable {
   struct Extended: Sendable {
     let reading: Reading
     let minutes: Int
+    var freshness: TimeInterval { minutes == 1 ? 2.5 : 8 }
   }
   struct Display: Sendable {
     var value: Reading?
@@ -74,7 +75,7 @@ struct LiveHRV: Sendable {
     let validEdge: Bool
   }
   private var timed = [Timed]()
-  // A distinct, explicitly labelled longer sample for intermittently transmitted
+  // A distinct, explicitly labelled rolling sample for intermittently transmitted
   // beat pairs. It never enters the 60 s trend, baseline, or minute history.
   private var extendedPairs = [Timed]()
   private var extended: Extended?
@@ -170,9 +171,21 @@ struct LiveHRV: Sendable {
     }
     fraction = Double(covered) / Double(Self.span)
     rejection = ""
-    guard fraction >= Self.requiredCoverage, usable >= Self.requiredPairs, adjacent else { return }
+    guard fraction >= Self.requiredCoverage, usable >= Self.requiredPairs else { return }
     guard sum > 0 else {
       rejection = "间期读数始终相同，无法确认逐搏数据"
+      return
+    }
+    guard adjacent else {
+      // On a single omitted notification, use only the verified edges still
+      // INSIDE the rolling minute. Retain their actual end time. This is a
+      // display-only calculation and cannot enter the one-minute baseline.
+      if extended == nil, last.validEdge, dt <= 2.5, arrival <= 2.5,
+         (300...2000).contains(dt * 1000 - rr), abs(last.rr - rr) <= last.rr * 0.25 {
+        let segment = Reading(at:last.at, value:sqrt(sum / Double(usable)),
+                              coverage:fraction, pairs:usable)
+        extended = Extended(reading:segment, minutes:1)
+      }
       return
     }
     let result = Reading(
@@ -375,7 +388,7 @@ struct LiveHRV: Sendable {
       if let c = grid.column(p.at) { answer.plot[c] = p.value }
     }
     if answer.value == nil, let candidate=extended, !waitingForClock,
-       (0...8).contains(now.timeIntervalSince(candidate.reading.at)) {
+       (0...candidate.freshness).contains(now.timeIntervalSince(candidate.reading.at)) {
       answer.extended=candidate
       answer.badge="近" + String(candidate.minutes) + "分"
       let pairs=candidate.reading.pairs ?? 0

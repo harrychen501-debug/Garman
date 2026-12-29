@@ -51,7 +51,7 @@ struct BodyFeedback: Equatable, Sendable {
     guard cell != 0 else { return 0 }
     let base = Int(cell & 7)
     switch cell >> 3 {
-    case 1 where lungs > 0: return UInt8(lungs)
+    case 1 where lungs >= 5 && base == 3: return 4
     case 2 where beat > 0: return beat == 3 ? 9 : 8
     case 3 where beat > 0: return beat >= 2 ? 8 : 12
     case 4 where beat >= 2: return beat == 3 ? 8 : 12

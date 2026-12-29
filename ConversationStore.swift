@@ -4,7 +4,7 @@ import SQLite3
 /// A user turn is committed before invoking the CLI. An interrupted turn stays
 /// visible but is never mistaken for an answer or resubmitted automatically.
 struct ConversationTurn: Identifiable, Equatable, Sendable {
-  enum Kind: Int, Sendable { case message, report, note }
+  enum Kind: Int, Sendable { case message, report, note, observation }
   let id: Int64
   var created: Date
   var occurred: Date
@@ -15,7 +15,7 @@ struct ConversationTurn: Identifiable, Equatable, Sendable {
   var feedback: Int
   var excluded: Bool
   var revised: Bool
-  var isQuestion: Bool { kind != .note }
+  var isQuestion: Bool { kind == .message || kind == .report }
   var canRecall: Bool { !excluded && (kind == .note || reply != nil || revised || pinned) }
 }
 
@@ -68,6 +68,7 @@ final class ConversationStore {
       }
       sqlite3_busy_timeout(db, 750)
       try execute("PRAGMA trusted_schema = OFF")
+      try execute("PRAGMA foreign_keys = ON")
       try execute("PRAGMA journal_mode = DELETE")
       try execute("PRAGMA secure_delete = ON")
       try execute("PRAGMA synchronous = FULL")
@@ -82,6 +83,13 @@ final class ConversationStore {
         """)
       try execute("CREATE INDEX IF NOT EXISTS eventTime ON turns(occurred)")
       try execute("CREATE TABLE IF NOT EXISTS options(name TEXT PRIMARY KEY,value INTEGER NOT NULL)")
+      try execute("CREATE TABLE IF NOT EXISTS local_profile(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)")
+      // A token represents a window or episode already submitted, even
+      // when the model elects to stay silent. It never holds measurements.
+      try execute("CREATE TABLE IF NOT EXISTS auto_checks(token TEXT PRIMARY KEY,stamp REAL NOT NULL,done INTEGER NOT NULL DEFAULT 0)")
+      // Only manual overrides are durable. Automatic topics are a view
+      // over eligible user turns, so deleting the source erases its effect.
+      try execute("CREATE TABLE IF NOT EXISTS local_topics(name TEXT PRIMARY KEY,active INTEGER NOT NULL CHECK(active IN (0,1)))")
       // Quoted answers can contain old notes. After deletion, exclusion
       // or correction never quote earlier replies, even in another turn.
       let watermark="""
@@ -145,17 +153,55 @@ final class ConversationStore {
     }
     return rows
   }
+  func facts() throws ->ProfileFacts {
+    var answer=ProfileFacts()
+    try execute("SELECT json FROM local_profile WHERE id=1") {q in
+      guard let ptr=sqlite3_column_text(q,0),sqlite3_column_bytes(q,0)<=8*1024*1024 else{throw Failure.storage}
+      answer=try JSONDecoder().decode(ProfileFacts.self,from:Data(String(cString:ptr).utf8))
+    }
+    return answer
+  }
+  // Update the latest revision, including changes from a second connection.
+  @discardableResult func updateFacts(resetTopics:Bool=false,_ transform:(inout ProfileFacts)throws->Void)throws->ProfileFacts {
+    try execute("BEGIN IMMEDIATE")
+    do {
+      var value=try facts()
+      try transform(&value)
+      if resetTopics {try execute("DELETE FROM local_topics")}
+      let data=try JSONEncoder().encode(value)
+      guard data.count<=8*1024*1024,let text=String(data:data,encoding:.utf8) else{throw Failure.storage}
+      try execute("INSERT INTO local_profile(id,json) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json",[.text(text)])
+      try execute("COMMIT")
+      return value
+    } catch {
+      try? execute("ROLLBACK");throw error
+    }
+  }
   func isRecallEnabled() throws -> Bool {
     try integer("SELECT COUNT(*) FROM options WHERE name='recall' AND value=0") == 0
   }
   func setRecall(_ value:Bool) throws {
+    if !value {try execute("UPDATE auto_checks SET done=1 WHERE done=0")}
     try execute("INSERT OR REPLACE INTO options(name,value) VALUES('recall',?)",[.number(value ? 1:0)])
   }
+  func lastFollowUp(at now:Date,zone:TimeZone)throws->String? {
+    guard try isRecallEnabled(),let turn=try page(limit:1).last,turn.canRecall,
+          turn.feedback>=0,!turn.revised,let reply=turn.reply,
+          (0...900).contains(now.timeIntervalSince(turn.created)),
+          ProfileFacts.key(now,zone:zone)==ProfileFacts.key(turn.created,zone:zone),
+          turn.id>Int64(try integer("SELECT value FROM options WHERE name='ignoreRepliesThrough'"))
+    else{return nil}
+    return reply
+  }
   func count() throws -> Int { try integer("SELECT COUNT(*) FROM turns") }
-  func page(limit:Int=40, before:Int64 = .max, search:String="", memories:Bool=false) throws -> [ConversationTurn] {
+  func page(limit:Int=40, before:Int64 = .max, search:String="", memories:Bool=false,notesOnly:Bool?=nil) throws -> [ConversationTurn] {
     var clause = "WHERE id < ?"
     var args:[Value] = [.number(before)]
-    if memories { clause += " AND excluded=0 AND (pinned=1 OR kind=2 OR revised=1)" }
+    if memories {
+      clause += " AND excluded=0"
+      if let notesOnly {clause += notesOnly ? " AND kind=2":" AND pinned=1"}
+      else {clause += " AND (pinned=1 OR kind=2 OR revised=1)"}
+    }
     let term = search.trimmingCharacters(in:.whitespacesAndNewlines)
     if !term.isEmpty {
       clause += " AND (instr(lower(user),lower(?))>0 OR instr(lower(reply),lower(?))>0)"
@@ -203,7 +249,7 @@ final class ConversationStore {
   }
   func finish(_ id:Int64,reply:String) throws {
     guard !reply.isEmpty,!reply.utf8.contains(0),reply.utf8.count<=65536 else {throw Failure.invalidText}
-    try execute("UPDATE turns SET reply=? WHERE id=? AND kind!=2 AND reply IS NULL AND revised=0",
+    try execute("UPDATE turns SET reply=? WHERE id=? AND kind IN (0,1) AND reply IS NULL AND revised=0",
                 [.text(reply),.number(id)])
     guard sqlite3_changes(db)==1 else {throw Failure.outdated}
   }
@@ -227,12 +273,111 @@ final class ConversationStore {
     try execute("UPDATE turns SET feedback=? WHERE id=? AND reply IS NOT NULL",[.number(Int64(mark)),.number(id)])
   }
   func remove(_ id:Int64) throws { try execute("DELETE FROM turns WHERE id=?",[.number(id)]) }
-  func clear() throws { try execute("DELETE FROM turns") }
+  func clear() throws {
+    try execute("UPDATE auto_checks SET done=1 WHERE done=0")
+    try execute("DELETE FROM turns")
+  }
+  // Bind clear confirmation to the exact conversation. New turns, including
+  // background observations, must never be swept up by an older request.
+  func clear(through last:Int64,count expected:Int)throws {
+    try execute("BEGIN IMMEDIATE")
+    do {
+      guard try page(limit:1).last?.id==last,try count()==expected else {throw Failure.outdated}
+      try clear()
+      try execute("COMMIT")
+    } catch {try? execute("ROLLBACK");throw error}
+  }
+  func correct(_ prior:ConversationTurn,to replacement:String,at now:Date)throws {
+    try execute("BEGIN IMMEDIATE")
+    do {
+      guard try page(limit:1).last==prior else {throw Failure.outdated}
+      try exclude(prior.id,true)
+      try append(replacement,kind:.note,created:now,pinned:prior.pinned)
+      try execute("COMMIT")
+    } catch {try? execute("ROLLBACK");throw error}
+  }
+  func checkedReview(_ token:String)throws->Bool {
+    var found=false
+    try execute("SELECT 1 FROM auto_checks WHERE token=?",[.text(token)]){_ in found=true}
+    return found
+  }
+  func reserveReview(_ tokens:[String],at now:Date)throws->Bool {
+    guard !tokens.isEmpty,Set(tokens).count==tokens.count else{return false}
+    try execute("BEGIN IMMEDIATE")
+    do {
+      try execute("DELETE FROM auto_checks WHERE stamp<?",[.instant(now.addingTimeInterval(-10*86400))])
+      for token in tokens {
+        try execute("INSERT OR IGNORE INTO auto_checks(token,stamp) VALUES(?,?)",[.text(token),.instant(now)])
+        if sqlite3_changes(db) != 1 {try execute("ROLLBACK");return false}
+      }
+      try execute("COMMIT");return true
+    } catch {try? execute("ROLLBACK");throw error}
+  }
+  // A single atomic commit. Never leave a half-written unsolicited question.
+  @discardableResult func concludeReview(_ tokens:[String],at stamp:Date,title:String,answer:String?)throws->Bool {
+    guard !tokens.isEmpty else{return false}
+    try execute("BEGIN IMMEDIATE")
+    do {
+      for token in tokens {
+        try execute("UPDATE auto_checks SET done=1 WHERE token=? AND stamp=? AND done=0",[.text(token),.instant(stamp)])
+        if sqlite3_changes(db) != 1 {try execute("ROLLBACK");return false}
+      }
+      if let answer {
+        let value=try checked(title),result=try checked(answer)
+        try execute("INSERT INTO turns(created,occurred,kind,user,reply) VALUES(?,?,?,?,?)",
+          [.instant(stamp),.instant(stamp),.number(Int64(ConversationTurn.Kind.observation.rawValue)),.text(value),.text(result)])
+      }
+      try execute("COMMIT");return answer != nil
+    } catch {try? execute("ROLLBACK");throw error}
+  }
 }
 
 extension ConversationStore {
+  func following(now:Date=Date(),zone:TimeZone = .current)throws->[String] {
+    guard try isRecallEnabled() else{return []}
+    var included=Set<String>(),stopped=Set<String>()
+    try execute("SELECT name,active FROM local_topics"){q in
+      guard let n=sqlite3_column_text(q,0) else{return}
+      let name=String(cString:n)
+      if sqlite3_column_int(q,1)==1 {included.insert(name)} else {stopped.insert(name)}
+    }
+    let rows=try list("""
+      WHERE occurred<=? AND occurred>=? AND kind IN (0,2) AND excluded=0
+      AND (kind=2 OR reply IS NOT NULL OR pinned=1 OR revised=1)
+      ORDER BY occurred DESC,id DESC LIMIT 1800
+      """,[.instant(now),.instant(now.addingTimeInterval(-57*86400))])
+    for t in rows {
+      let reports=PersonalEvent.mentions(t.user,at:t.occurred,entered:t.created,explicit:t.kind == .note,zone:zone)
+      for r in reports where r.yes && !ProfileFacts.topics.contains(r.key) &&
+          PersonalEvent.validTopic(r.key) && !stopped.contains(r.key) {included.insert(r.key)}
+    }
+    return included.sorted()
+  }
+  func follow(_ name:String)throws {
+    guard try isRecallEnabled(),PersonalEvent.validTopic(name),!ProfileFacts.topics.contains(name) else{throw Failure.invalidText}
+    try execute("INSERT OR REPLACE INTO local_topics(name,active) VALUES(?,1)",[.text(name)])
+  }
+  func stopFollowing(_ name:String)throws {
+    try execute("INSERT OR REPLACE INTO local_topics(name,active) VALUES(?,0)",[.text(name)])
+  }
+
   // Recall is rebuilt for each explicit request. No hidden transcript, embedding
   // or model-generated user profile can outlive an edit or deletion.
+  // Local profile only. No prompts, model replies or feedback are facts.
+  // Keep every source editable through the ordinary conversation actions.
+  func personalRecords(now: Date,zone:TimeZone) throws -> (observations:[PersonalEvent],notes:[ConversationTurn]) {
+    guard try isRecallEnabled() else {return ([],[])}
+    var calendar=Calendar(identifier:.gregorian);calendar.timeZone=zone
+    let lower=calendar.date(byAdding:.day,value:-56,to:calendar.startOfDay(for:now))!
+    let rows = try list("WHERE occurred<=? AND occurred>=? AND excluded=0 AND kind IN (0,2) AND (kind=2 OR reply IS NOT NULL OR pinned=1 OR revised=1) ORDER BY occurred DESC,id DESC LIMIT 1800",
+                        [.instant(now),.instant(lower)])
+    let custom=Set(try following(now:now,zone:zone))
+    let diary=rows.flatMap { t in
+      PersonalEvent.observations(t.user,at:t.occurred,entered:t.created,explicit:t.kind == .note,zone:zone,following:custom)
+    }
+    let kept=try list("WHERE occurred<=? AND excluded=0 AND kind IN (0,2) AND (kind=2 OR pinned=1 OR revised=1) ORDER BY occurred DESC,id DESC LIMIT 4",[.instant(now)])
+    return (diary,kept)
+  }
   func recall(question: String?, excluding: Int64, at now: Date, zone: TimeZone = .current) throws -> ConversationRecall {
     guard try isRecallEnabled() else {return .init()}
     let watermark=try integer("SELECT value FROM options WHERE name='ignoreRepliesThrough'")
@@ -245,7 +390,7 @@ extension ConversationStore {
     let terms = ConversationRecall.terms(question ?? "")
     if !terms.isEmpty {
       let search = terms.map { _ in "instr(lower(user),lower(?))>0" }.joined(separator:" OR ")
-      matches = try list(visible + " AND kind!=1 AND (" + search + ") ORDER BY id DESC LIMIT 12",
+      matches = try list(visible + " AND kind IN (0,2) AND (" + search + ") ORDER BY id DESC LIMIT 12",
                          args + terms.map{.text($0)})
     }
     let votes=try list(visible + " AND feedback<>0 AND kind=? AND reply IS NOT NULL AND id>? ORDER BY id DESC LIMIT 40",
@@ -253,12 +398,15 @@ extension ConversationStore {
     let preference=ConversationRecall.preferredStyle(votes.compactMap{ t in
       t.reply.map{(t.feedback,$0)}
     })
-    let events = try list(visible + " AND kind!=1 AND occurred>=? ORDER BY id DESC LIMIT 1800",
+    let events = try list(visible + " AND kind IN (0,2) AND occurred>=? ORDER BY id DESC LIMIT 1800",
                           args + [.instant(now.addingTimeInterval(-57*86400))])
     // Never feed the assistant's past claims into the diary. Only verbatim
     // user disclosures are eligible to enter matched-day comparisons.
-    let diary = events.compactMap { PersonalEvent.parse($0.user, at:$0.occurred, entered:$0.created,
-                                                         explicit:$0.kind == .note, zone:zone) }
+    let context=try facts()
+    let custom=context.share ? Set(try following(now:now,zone:zone)):Set<String>()
+    let diary=events.flatMap{t in
+      PersonalEvent.observations(t.user,at:t.occurred,entered:t.created,explicit:t.kind == .note,zone:zone,following:custom)
+    }
     let candidates = Array(recent.prefix(2)) + Array(favorites.prefix(4)) + Array(matches.prefix(5))
       + Array(notes.prefix(4)) + recent + favorites
     let day=DateFormatter()
@@ -271,7 +419,7 @@ extension ConversationStore {
     for t in candidates where seen.insert(t.id).inserted {
       guard t.canRecall, saved.count < 14 else {continue}
       var data = ["时间":day.string(from:t.occurred)]
-      if t.kind == .report { data["类型"]="曾请求分析" }
+      if t.kind == .report || t.kind == .observation { data["类型"]=t.kind == .report ? "曾请求分析":"主动分析" }
       else {
         data[t.revised ? "用户更正" : t.pinned ? "用户标记" : t.kind == .note ? "用户记录" : "用户发言"] =
           t.user.count<=420 ? t.user : String(t.user.prefix(200))+"〔中间省略〕"+String(t.user.suffix(200))
@@ -283,13 +431,14 @@ extension ConversationStore {
         allowPrevious=false
       }
       if t.feedback != 0 {data["用户反馈"]=t.feedback>0 ? "有帮助":"这次解读没帮助，重新分析"}
-      if t.kind == .report, data.count==2 { continue }
+      if t.kind == .report || t.kind == .observation, data.count==2 { continue }
       guard let bin=try? JSONSerialization.data(withJSONObject:data,options:[.sortedKeys,.withoutEscapingSlashes]),
             bin.count <= budget, let text=String(data:bin,encoding:.utf8) else {continue}
       budget-=bin.count; saved.append((t.id,text))
     }
     var rows=saved.sorted{$0.0<$1.0}.map{$0.1}
     if !preference.isEmpty {rows.append(preference)}
-    return .init(transcript:rows.joined(separator:"\n"),events:diary)
+    let marks=context.share ? context.observations(now:now,zone:zone,following:custom):[]
+    return .init(transcript:rows.joined(separator:"\n"),events:diary+marks,profile:context.analysisContext(at:now,zone:zone,following:custom))
   }
 }

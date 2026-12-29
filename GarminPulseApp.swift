@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 import Combine
 import Network
@@ -6,6 +7,23 @@ import Network
 @main
 enum GarminPulseMain {
     @MainActor static func main() {
+        // Process-only registration also covers launching the binary from Terminal.
+        if let root = Bundle.main.resourceURL {
+            for n in [8,10] {
+                let name = "GarmanMatrix\(n)-Regular"
+                let size = CGFloat(n) * 1.5
+                if NSFont(name: name, size: size) == nil {
+                    let file = root.appendingPathComponent("Fusion/10/\(name).ttf")
+                    CTFontManagerRegisterFontsForURL(file as CFURL, .process, nil)
+                }
+                if CommandLine.arguments.contains("--verify-instrument") {
+                    guard let font = NSFont(name: name, size: size), font.fontName == name,
+                          abs(("睡眠" as NSString).size(withAttributes: [.font: font]).width - 2*size) < 0.1 else {
+                        fputs("Invalid conversation font\n",stderr);exit(1)
+                    }
+                }
+            }
+        }
         // Check the signed bundle before AppModel, user defaults, BLE, OTA, or
         // any archive paths are initialized. Only packaged demo data is used.
         if CommandLine.arguments.contains("--verify-instrument") {
@@ -23,6 +41,9 @@ enum GarminPulseMain {
             let board=YesterdayBoard.demo
             let grid=board.panel
             guard grid.pixels.count==352*YesterdayBoard.height(extra: Instrument.optionalMetrics),grid.pixels.contains(7),
+                  ScanBody.render(0).contains(where:{$0>>3==2}),
+                  !ScanBody.render(.pi).contains(where:{$0>>3==2}),
+                  ScanBody.render(0) != ScanBody.render(0,expansion:1),
                   ScanBody.render(0) != ScanBody.render(.pi/2),
                   evidence.hasEvidence,evidence.summary.contains("当前72"),!board.spots.isEmpty else {
                 fputs("Instrument self-test failed\n",stderr);exit(1)
@@ -130,6 +151,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
             scheduleInitialPresentation()
         }
         if !model.preview {
+            ProfileSources.shared.attach(model)
             if model.bluetooth.hasSavedWatch {
                 model.fileSyncRequested = CommandLine.arguments.contains("--cirqa-read") && !model.cloudSyncEnabled
                 model.bluetooth.reconnectSaved()
@@ -156,6 +178,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
     }
 
     func applicationWillTerminate(_ notification:Notification) {
+        ProfileSources.shared.detach()
         connectivity?.cancel()
         connectivity=nil
     }
@@ -325,15 +348,28 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
         controller.view.frame=NSRect(origin:.zero,size:size)
         controller.view.layoutSubtreeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline:.now()+0.5) { [self,window,controller] in
-            let view=controller.view
-            view.frame=NSRect(origin:.zero,size:view.fittingSize)
-            view.layoutSubtreeIfNeeded()
-            view.displayIfNeeded()
-            model.menuPopoverSize=view.bounds.size
-            model.writeRuntimeState()
-            withExtendedLifetime(window) {captureShowcase(view)}
-            exit(0)
+            captureReadyPreview(window, controller, remaining:180)
         }
+    }
+
+    private func captureReadyPreview(_ window:NSWindow,_ controller:PulseMenuHostingController,remaining:Int) {
+        let args=CommandLine.arguments
+        let editor=["basics","habits","health","sources"].contains { args.contains("--\($0)-showcase") }
+        if args.contains("--profile-showcase"),!editor,!model.previewProfileRendered {
+            guard remaining>0 else {exit(5)}
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.1) { [self,window,controller] in
+                captureReadyPreview(window,controller,remaining:remaining-1)
+            }
+            return
+        }
+        let view=controller.view
+        view.frame=NSRect(origin:.zero,size:view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        model.menuPopoverSize=view.bounds.size
+        model.writeRuntimeState()
+        withExtendedLifetime(window) {captureShowcase(view)}
+        exit(0)
     }
 
     private func captureShowcase(_ view: NSView) {

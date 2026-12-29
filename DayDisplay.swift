@@ -26,49 +26,67 @@ extension Instrument {
     let ink = charging ? 7 : n <= 15 ? 11 : 15
     for col in 0..<count { for row in 2...6 { dot(x + 2 + col, y + row, ink) } }
   }
-  mutating func header(connected: Bool, demo: Bool, battery: Int?, charging: Bool = false) {
+  mutating func header(connected: Bool, demo: Bool, battery: Int?, charging: Bool = false, pending: String? = nil, showChatEntry:Bool = false) {
+    let dx=max(0,columns-Self.width-(showChatEntry ? 72:0))
     let mark = [0, 3, 6, 10, 14, 8, 4, 7, 11, 6, 3]
     for (i, h) in mark.enumerated() { for j in 0...h { dot(14 + i * 2, 17 - h / 2 + j, 7) } }
     label("Garman", 41, 7, 9, 10, 2)
     if demo { label("DEMO", 120, 13, 11, 8) }
     let percent = connected ? battery.flatMap { (0...100).contains($0) ? $0 : nil } : nil
     let amount = percent.map { "\($0)%" } ?? "--"
-    label("CIRQA", 179, 12, 10)
+    label(pending ?? "CIRQA", dx+179, 12, pending == nil ? 10 : 11)
     label(
-      amount, 243 - Self.width(amount), 12,
+      amount, dx+243 - Self.width(amount), 12,
       percent == nil ? 14 : (percent! <= 15 && !charging ? 11 : 10))
-    batteryGlyph(percent, 249, 13, charging: charging)
+    batteryGlyph(percent, dx+249, 13, charging: charging)
     // The same two targets are available on both dashboards.
-    let bt = connected ? 7 : 11
-    icon([16, 24, 20, 146, 84, 56, 16, 56, 84, 146, 20, 24, 16], 287, 11, bt)
-    if !connected {
+    let bt = connected && pending == nil ? 7 : 11
+    icon([16, 24, 20, 146, 84, 56, 16, 56, 84, 146, 20, 24, 16], dx+287, 11, bt)
+    if !connected && pending == nil {
       for i in 0...4 {
-        dot(299 + i, 15 + i, 11)
-        dot(303 - i, 15 + i, 11)
+        dot(dx+299 + i, 15 + i, 11)
+        dot(dx+303 - i, 15 + i, 11)
       }
     }
-    for y in 11...23 { dot(310, y, 1) }
-    for y in 11...17 { dot(329, y, 10) }
-    for sign in [-1, 1] {
-      for (dx, dy) in [
-        (3, -4), (4, -4), (5, -3), (5, -2), (6, -1), (6, 0), (6, 1), (5, 2), (5, 3), (4, 4), (3, 5),
-        (2, 5), (1, 5), (0, 5),
-      ] {
-        dot(329 + sign * dx, 18 + dy, 10)
-      }
-    }
+    for y in 11...23 { dot(dx+310, y, 1) }
+    powerGlyph(dx+329,18)
     rule(35)
   }
+  // Mirror one octant about both axes. Sides and base have the same
+  // curvature, with a centred opening around the one-cell stem.
+  mutating func powerGlyph(_ cx:Int,_ cy:Int) {
+    for (a,b) in [(0,7),(1,7),(2,7),(3,6),(4,6),(5,5)] {
+      for (x,y) in [(a,b),(b,a)] {
+        for sign in [-1,1] {
+          dot(cx+sign*x,cy+y,10)
+          if x>=3 {dot(cx+sign*x,cy-y,10)}
+        }
+      }
+    }
+    for y in -8...0 {dot(cx,cy+y,10)}
+  }
+  mutating func conversationEntry(unread:Bool=false) {
+    let x=columns-44
+    for y in 11...23 {dot(x-28,y,1)}
+    if unread {
+      for y in 16...18 { for i in -1...1 { dot(x-20+i,y,11) } }
+    }
+    center("对话",x,12,7)
+    for i in 0...4 {
+      dot(x+19+i,13+i,7)
+      dot(x+19+i,21-i,7)
+    }
+  }
   mutating func dateRail(
-    _ day: ReviewWindow, yesterday: Bool, mode: String? = nil, update: Bool = false
+    _ day: ReviewWindow, yesterday: Bool, mode: String? = nil, update: Bool = false, centerTitle: String? = nil
   ) {
     let y = 44
     if yesterday {
       label(mode ?? "历史看板", 15, y, mode == nil ? 10 : 11, mode == nil ? 10 : 8)
-      label("实时", 304, y, 7)
+      label("实时", columns-48, y, 7)
       for i in 0...4 {
-        dot(331 + i, y + 1 + i, 7)
-        dot(331 + i, y + 9 - i, 7)
+        dot(columns-21 + i, y + 1 + i, 7)
+        dot(columns-21 + i, y + 9 - i, 7)
       }
     } else {
       for i in 0...4 {
@@ -76,14 +94,15 @@ extension Instrument {
         dot(20 - i, y + 9 - i, 7)
       }
       label("昨日", 28, y, 7)
+      let width = update ? Self.width("可用更新") : mode.map{Self.width($0)} ?? 0
       if update {
-        label("可用更新", 297, y, 11)
+        label("可用更新", columns-15-width, y, 11)
       } else if let mode {
-        label(mode, 337 - Self.width(mode), y, 10)
+        label(mode, columns-15-width, y, 10)
       }
     }
     let date = (yesterday ? "昨日   " : "") + day.dateLabel(yesterday: yesterday)
-    center(date, 176, y, yesterday ? 11 : 9)
+    center(centerTitle ?? date, columns/2, y, yesterday ? 11 : 9)
     rule(63)
   }
   enum KeyState: String, CaseIterable { case idle, hover, down }
@@ -131,13 +150,6 @@ extension Instrument {
       for glyph in title {
         x = label(String(glyph), x, line + 10, text, 12) + tracking
       }
-    }
-  }
-  mutating func boardKey(at line: Int) {
-    rule(line)
-    for (x, ink, name) in [(105, 7, "直连"), (164, 11, "补录"), (223, 9, "末点")] {
-      for i in 0...2 { for j in 0...2 { dot(x + i, line + 11 + j, ink) } }
-      label(name, x + 8, line + 8, 10, 8)
     }
   }
 }

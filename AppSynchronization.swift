@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 
 @MainActor extension AppModel {
     func tickSynchronization(at date: Date) {
+        if !preview && !isMaintainingLocalStorage && !isClearingReadingHistory && !updater.isInstalling {
+            bluetooth.maintainLink(at: date)
+        }
         let previousStage = bluetooth.connectionStage(now: now)
         let oldStale = Set(metrics.keys.filter { isStale($0) })
         let previousDay = Calendar.current.startOfDay(for: now)

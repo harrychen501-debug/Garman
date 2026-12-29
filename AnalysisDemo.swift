@@ -372,6 +372,19 @@ extension InstrumentDemo {
       }
       book.add(BandNap(start:tick(793),end:tick(815+Int(8*load)),updated:tick(825),deleted:false,source:0))
     }
+    let today = book.today.window.start
+    // One night across two calendar dates, including short periods awake.
+    let wake = today.addingTimeInterval(455*60)
+    for (key,score) in [("sleepScore",87.0),("sleepQuality",86.0),("sleepRecovery",89.0),("nightHRV",51.0)] {
+      book.add(key,at:wake,value:score,recovered:true)
+    }
+    for minute in 0...455 {
+      let time=today.addingTimeInterval(Double(minute*60))
+      let phase=minute % 93
+      let stage = (202...207).contains(minute) ? 1 : phase < 18 ? 3 : phase > 64 ? 4 : 2
+      book.add("stage",at:time,value:Double(stage),recovered:true)
+      book.add("bodyBattery",at:time,value:round(32+Double(minute)*0.117),recovered:false)
+    }
     return book
   }
 }

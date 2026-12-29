@@ -691,8 +691,8 @@ struct PersonalAnalysis {
       eligible = true
     }
     if live.connected,live.variability == nil,let sample=live.extended,
-       window.contains(sample.reading.at), (0...8).contains(now.timeIntervalSince(sample.reading.at)) {
-      lines.append("最近 "+String(sample.minutes)+" 分钟的分段 HRV "+n(sample.reading.value)+" ms，使用确认相邻的 "+String(sample.reading.pairs ?? 0)+" 对间隔。只称近几分钟估算，与一分钟和整晚数据分开。")
+       window.contains(sample.reading.at), (0...sample.freshness).contains(now.timeIntervalSince(sample.reading.at)) {
+      lines.append("最近 "+String(sample.minutes)+" 分钟的分段 HRV "+n(sample.reading.value)+" ms，使用确认相邻的 "+String(sample.reading.pairs ?? 0)+" 对间隔。只解释这段时间的估算，和连续记录、整晚数据分开。")
       eligible=true
     }
     for item in vital {
@@ -854,6 +854,11 @@ struct PersonalAnalysis {
       lines += matchedLoad(archive)
       lines += oxygenContext(archive)
       lines += personalPattern(archive)
+      if !recall.profile.isEmpty {
+        lines.append("本人选择加入的生活背景。日历只说明安排，Mac 只说明有操作，天气是室外环境。按实际日期核对用户确认的行为。")
+        lines+=recall.profile
+        eligible=true
+      }
       lines += learned(recall.events,in:archive)
       lines += personalVariability(archive,live:live)
       lines += batteryContext(archive)

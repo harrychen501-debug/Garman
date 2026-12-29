@@ -17,6 +17,9 @@ struct ReviewArchive: Sendable {
   var excludedLegacy = false
   var failedFiles = 0
   var invalidRows = false
+  var profileFromBand:DatedBasics?
+  var confirmedSleep=[String:SleepWindow]()
+  var dismissedSleep=Set<String>()
   var today: DayReview { day(0) }
   var yesterday: DayReview { day(1) }
 

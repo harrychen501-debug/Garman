@@ -5,6 +5,46 @@ import Foundation
 enum RecoveryContext {
   struct Night {
     var staged = 0
+    var stages = [DayReview.Reading]()
+    // These are the boundaries of the recorded sleep stages. Never infer a
+    // bedtime from a clock, heart rate, battery level or a previous score.
+    func recordedPeriod(in window: ReviewWindow) -> String? {
+      let ordered = stages.sorted { $0.date < $1.date }
+      guard let first = ordered.first(where: { $0.value >= 2 })?.date,
+            let last = ordered.last(where: { $0.value >= 2 })?.date,
+            first < last, window.contains(last),
+            !zip(ordered,ordered.dropFirst()).contains(where: {
+              $1.date > first && $0.date < last && $1.date.timeIntervalSince($0.date) > 1800
+            })
+      else { return nil }
+      let start = window.display(first,format:"MM/dd HH:mm")
+      let same = window.contains(first)
+      let end = window.display(last,format:same ? "HH:mm":"MM/dd HH:mm")
+      return start + "–" + end
+    }
+    // A minute with no stage is unknown. Do not count gaps as sleep.
+    // Use elapsed intervals (not an inclusive sample count) to match the
+    // endpoints shown in the header, including the night a clock changes.
+    var stageMinutes:(asleep:Int,awake:Int,deep:Int)? {
+      let ordered=stages.sorted{$0.date<$1.date}
+      guard let first=ordered.firstIndex(where:{$0.value>=2}),
+            let last=ordered.lastIndex(where:{$0.value>=2}),first<last else{return nil}
+      var sleep=0.0,awake=0.0,deep=0.0
+      for i in first..<last {
+        let dt=ordered[i+1].date.timeIntervalSince(ordered[i].date)
+        guard dt>0,dt<=90 else{return nil}
+        switch ordered[i].value {
+        case 1:awake+=dt
+        case 2,4:sleep+=dt
+        case 3:sleep+=dt;deep+=dt
+        default:return nil
+        }
+      }
+      let total=Int(((sleep+awake)/60).rounded()),asleep=Int((sleep/60).rounded())
+      guard asleep>=30 else{return nil}
+      return (asleep,total-asleep,Int((deep/60).rounded()))
+    }
+
     var pulse = [Double]()
     var breathing = [Double]()
     var charges = [DayReview.Reading]()
@@ -33,14 +73,16 @@ enum RecoveryContext {
     // occur at night. Limit the evaluation to the evening and next morning.
     for (period, evening) in [(previous, true), (day, false)] {
       let naps = period.naps
-      let edge = period.window.end.addingTimeInterval(-6 * 3600)
-      let noon = period.window.start.addingTimeInterval(12 * 3600)
-      guard period.window.minutes == 1440 else { continue }
-      for (minute, stage) in period.sleep where stage.value >= 2 && stage.value <= 4 {
-        guard evening ? stage.date >= edge : stage.date < noon else { continue }
+      var calendar = Calendar(identifier:.gregorian)
+      calendar.timeZone = period.window.zone
+      for (minute, stage) in period.sleep where (1...4).contains(stage.value) {
+        let hour = calendar.component(.hour, from:stage.date)
+        guard evening ? hour >= 18 : hour < 12 else { continue }
         guard
           !naps.contains(where: { $0.start <= stage.date && ($0.end ?? .distantPast) > stage.date })
         else { continue }
+        result.stages.append(stage)
+        guard stage.value >= 2 else { continue }
         result.staged += 1
         if let item = period.tracks["bodyBattery"]?.points[minute] { result.charges.append(item) }
         if let value = period.tracks["heartRate"]?.points[minute]?.value {
@@ -51,6 +93,9 @@ enum RecoveryContext {
         }
       }
     }
+    // A late evening sample alone is not the next morning's sleep.
+    guard result.stages.contains(where: { day.window.contains($0.date) && $0.value >= 2 })
+    else { return Night() }
     return result
   }
   struct NapComparison {
@@ -89,11 +134,75 @@ enum RecoveryContext {
     guard times.count == records.count else { return nil }
     return times.reduce(0, +) / 60
   }
+  /// A measured change in the morning is useful even when no staged sleep file
+  /// has arrived. The window is civil midnight to noon, not an inferred bedtime.
+  struct Morning {
+    let score: Double?
+    let span: (start: DayReview.Reading, end: DayReview.Reading)?
+    let date: String
+    let period: String
+    let heartMinutes: Int
+    let pulse: Double?
+    var summary: String {
+      var text = "今晨 " + date + " "
+      if score == nil { text += "本机还没收到今天的睡眠总分。" }
+      if let span {
+        text += period + " 身体电量从 " + DayReview.number(span.start.value) + "% 到 " + DayReview.number(span.end.value) + "%。"
+        if let pulse {
+          text += "同一时段有 " + String(heartMinutes) + " 个心率采样分钟，中位数 " + DayReview.number(pulse) + " bpm。"
+        }
+        text += "这是有实测数据的早间时段，不当作入睡和起床时间，不用电量换算睡眠评分。"
+      }
+      return text
+    }
+  }
+  static func morning(_ book: ReviewArchive) -> Morning {
+    let today = book.today, window = today.window
+    var calendar = Calendar(identifier:.gregorian)
+    calendar.timeZone = window.zone
+    let noon = calendar.date(bySettingHour:12, minute:0, second:0, of:window.start) ?? window.end
+    let energy = today.track("bodyBattery").points.values
+      .filter { $0.date < noon && $0.date <= book.now && (0...100).contains($0.value) }
+      .sorted { $0.date < $1.date }
+    var best: (start: DayReview.Reading, end: DayReview.Reading)?
+    var period = "", count = 0
+    var longest = 0.0
+    var origin = 0
+    for (i,value) in energy.enumerated() {
+      if i > 0 && value.date.timeIntervalSince(energy[i-1].date) > 2700 {origin = i}
+      let duration = value.date.timeIntervalSince(energy[origin].date)
+      if duration >= 3600, i-origin >= 3, duration >= longest {
+        best=(energy[origin],value);longest=duration
+      }
+    }
+    var pulse: Double?
+    if let best {
+      let format = window.minutes == 1440 ? "HH:mm" : "HH:mm Z"
+      period = window.display(best.start.date,format:format) + "–" + window.display(best.end.date,format:format)
+      let samples = today.track("heartRate").points.values
+        .filter { best.start.date <= $0.date && $0.date <= best.end.date }.map(\.value)
+      count=samples.count
+      if count >= 30 && Double(count)*60 >= 0.75*longest {pulse = PersonalBaseline.quantile(samples,0.5)}
+    }
+    return Morning(score:today.last["sleepScore"]?.value,span:best,
+                   date:window.display(window.start,format:"MM/dd"),period:period,
+                   heartMinutes:count,pulse:pulse)
+  }
+
   static func lines(_ book: ReviewArchive) -> [String] {
     let median = PersonalBaseline.quantile
     var output = [String]()
     let today = book.today
     let lastNight = night(endingOn: today, previous: book.yesterday)
+    let latest = morning(book)
+    // A dated score already appears once in the daily sleep fields below.
+    if let interval = lastNight.recordedPeriod(in:today.window) {
+      output.append("同一觉的睡眠分期记录时间 " + interval + "。只写记录时段，中间可能有清醒。")
+    } else if let observed=book.observedSleep {
+      output.append(observed.summary(book.zone))
+    } else if latest.span != nil && lastNight.staged == 0 {
+      output.append(latest.summary)
+    }
     var pulse = PersonalBaseline()
     var breathing = PersonalBaseline()
     var charge = PersonalBaseline()

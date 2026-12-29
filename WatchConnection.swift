@@ -53,7 +53,7 @@ enum BluetoothAccess: Int, CaseIterable {
 }
 
 enum ConnectionStartupPolicy {
-    enum WakeAction { case none, reconnect, restartTransport }
+    enum WakeAction { case none, reconnect, checkStream }
     static func canConnect(automatically: Bool, savedWatch: Bool, access: BluetoothAccess, preview: Bool) -> Bool {
         automatically && savedWatch && access == .allowed && !preview
     }
@@ -62,7 +62,8 @@ enum ConnectionStartupPolicy {
     }
     static func afterWake(activated: Bool, requested: Bool, automatic: Bool, connected: Bool, connecting: Bool) -> WakeAction {
         guard activated && requested && automatic else { return .none }
-        return connected || connecting ? .restartTransport : .reconnect
+        if connected { return .checkStream }
+        return connecting ? .none : .reconnect
     }
 }
 
@@ -112,5 +113,56 @@ enum WatchSetupStep: Int, CaseIterable {
         if connected { return filesReady ? .sync : .confirm }
         if connecting { return .confirm }
         return scanning || discovered ? .choose : .prepare
+    }
+}
+
+/// A BLE connection alone is not a stream. Only a previously identified CIRQA
+/// that sent no protocol response is eligible for an automatic transport reset.
+struct BandLinkPolicy {
+    enum State: String { case offline, opening, waiting, receiving, quiet, retrying }
+    private(set) var retries = 0
+    private(set) var retryAt: Date?
+    private(set) var requestAt: Date?
+    private(set) var answered = false
+    private(set) var wake: Date?
+    mutating func opened() { requestAt = nil; answered = false; retryAt = nil; wake = nil }
+    mutating func woke(at now: Date, last: Date?) {
+        // Do not move an existing deadline on each short maintenance wake.
+        guard last != nil, retryAt == nil, wake == nil else { return }
+        wake = now
+    }
+    mutating func stalledAfterWake(at now: Date, last: Date?, busy: Bool) -> Bool {
+        guard let wake, let last else { return false }
+        guard last < wake, now >= wake else { self.wake = nil; return false }
+        guard !busy, now.timeIntervalSince(wake) >= 15, now.timeIntervalSince(last) >= 20 else { return false }
+        self.wake = nil
+        return true
+    }
+    mutating func registered(at time: Date) { requestAt = time }
+    mutating func received() { answered = true; retries = 0; retryAt = nil }
+    mutating func reset() { self = Self() }
+    func state(at now: Date, connected: Bool, connecting: Bool, lastSample: Date?) -> State {
+        if retryAt != nil { return .retrying }
+        guard connected else { return connecting ? .opening : .offline }
+        guard let lastSample else { return .waiting }
+        return (0...90).contains(now.timeIntervalSince(lastSample)) ? .receiving : .quiet
+    }
+    func silent(at time: Date, saved: Bool, idle: Bool) -> Bool {
+        guard let requestAt, saved, idle, !answered, retryAt == nil else { return false }
+        return time.timeIntervalSince(requestAt) >= 30
+    }
+    mutating func begin(at time: Date, saved: Bool, idle: Bool, automatic: Bool, manual: Bool = false) -> Bool {
+        guard silent(at: time, saved: saved, idle: idle), let requestAt else { return false }
+        guard manual || (automatic && retries < 2 &&
+            time.timeIntervalSince(requestAt) >= (retries == 0 ? 30 : 60)) else { return false }
+        retries += 1
+        self.requestAt = nil
+        retryAt = time.addingTimeInterval(3)
+        return true
+    }
+    mutating func resume(at now: Date) -> Bool {
+        guard let retryAt, now >= retryAt || retryAt.timeIntervalSince(now) > 5 else { return false }
+        self.retryAt = nil
+        return true
     }
 }

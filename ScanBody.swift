@@ -1,120 +1,153 @@
 import Foundation
 
-// Horizontal sections: height, lateral offset, anterior offset, width and depth radii.
-// Interpolate surface rings, then keep only the closest sample at each lamp.
+// Heroic Male Base Mesh (Mint, CC0), packed by Tools/prepare-body.py.
+// The head and chest rise smoothly relative to the pelvis. All landmark
+// tags are assigned in object space before depth testing, never on the back.
 enum ScanBody {
-  struct Vertex {
-    let x, z, nx, nz: Double
-    let y: Int
-    let contour: Bool
-    let rib: Double
-    let region: UInt8
+  private struct Corner: Sendable {
+    var x,y,z,nx,ny,nz:Double
   }
-  static let mesh: [Vertex] = {
-    var result = [Vertex]()
-    func loft(_ s: [[Double]], paired: Bool = false, chest: Bool = false, feet: Bool = false) {
-      for side in paired ? [-1.0, 1.0] : [1.0] {
-        for i in 1..<s.count {
-          let a = s[i - 1]
-          let b = s[i]
-          for y in Int(a[0])..<Int(b[0]) {
-            func v(_ j: Int) -> Double { a[j] + (b[j] - a[j]) * (Double(y) - a[0]) / (b[0] - a[0]) }
-            let r = v(3)
-            let d = v(4)
-            let h = Double(y - 49)
-            let expansion = chest ? max(0, 1 - h * h / 361) : 0
-            let count = Int(ceil(max(r, d) * 9))
-            for k in 0..<count {
-              let t = Double(k) * 2 * Double.pi / Double(count)
-              let u = cos(t)
-              let w = sin(t)
-              let length = hypot(u * d, w * r)
-              let vx = side * v(1) + r * u
-              let vz = v(2) + d * w
-              var region: UInt8 = 0
-              if chest && vz > 7 {
-                let rib = abs(vx) - 9 - h * 0.16
-                // Local chest coordinates, before perspective and breathing.
-                let centre = hypot(vx, h - 1)
-                if centre < 2 {
-                  region = 2
-                } else if centre < 3.3 {
-                  region = 3
-                } else if centre < 5 {
-                  region = 4
-                } else if h * h / 100 + rib * rib / 35 < 1 && h < 6 + abs(vx) * 0.18 {
-                  region = 1
-                }
-              } else if feet && y >= 193 {
-                region = 5
-              }
-              result.append(
-                Vertex(
-                  x: vx, z: vz, nx: u * d / length, nz: w * r / length,
-                  y: y, contour: k % max(1, count / 10) == 0, rib: expansion, region: region))
-            }
-          }
+  private struct Model: Sendable {
+    var vertices=[Corner]()
+    var faces=[(Int,Int,Int)]()
+  }
+  private static let mesh: Model = {
+    let bundle = Bundle.main
+    // Command-line tools run from the source tree. Apps load only signed resources.
+    let root = bundle.bundleURL.pathExtension == "app"
+      ? bundle.resourceURL : URL(fileURLWithPath:"Resources",isDirectory:true)
+    guard let path=root?.appendingPathComponent("Mannequin.bin") else {return Model()}
+    guard let data=try? Data(contentsOf:path),data.count>=8,Array(data.prefix(4))==Array("GM01".utf8) else{return Model()}
+    let a=[UInt8](data)
+    func u(_ p:Int)->Int {Int(a[p])+Int(a[p+1])*256}
+    func coord(_ p:Int)->Double {Double(Int16(bitPattern:UInt16(u(p))))/128}
+    func axis(_ p:Int)->Double {Double(Int8(bitPattern:a[p]))/127}
+    let size=u(4),total=u(6)
+    guard size==12627,total==19754,a.count==8+9*size+6*total else{return Model()}
+    var model=Model()
+    model.vertices.reserveCapacity(size)
+    for i in 0..<size {
+      let p=8+i*9
+      model.vertices.append(.init(x:coord(p),y:coord(p+2),z:coord(p+4),nx:axis(p+6),ny:axis(p+7),nz:axis(p+8)))
+    }
+    model.faces.reserveCapacity(total)
+    for i in 0..<total {
+      let p=8+size*9+i*6
+      let f=(u(p),u(p+2),u(p+4))
+      guard max(f.0,f.1,f.2)<size else{return Model()}
+      model.faces.append(f)
+    }
+    return model
+  }()
+  private static func ease(_ v:Double)->Double {let x=min(1,max(0,v));return x*x*(3-2*x)}
+  static func width(_ large:Bool)->Int {large ? 174:136}
+  static func height(_ large:Bool)->Int {large ? 266:208}
+  static func render(_ angle: Double, expansion: Double = 0,large:Bool=false) -> [UInt8] {
+    let cols=Self.width(large),rows=Self.height(large)
+    let magnification=Double(rows)/208
+
+    guard angle.isFinite,expansion.isFinite,!mesh.faces.isEmpty else {
+      return [UInt8](repeating:0,count:cols*rows)
+    }
+    let c=cos(angle),s=sin(angle),air=max(0,min(1,expansion))
+    // Average four subpixels inside each lamp to soften the silhouette in motion.
+    let width=2*cols,height=2*rows
+    var pos=[Corner]()
+    pos.reserveCapacity(mesh.vertices.count)
+    for p in mesh.vertices {
+      let ribs=ease((p.y-29)/15)*ease((88-p.y)/27)
+      let lift=air*ease((89-p.y)/38)*ease((49-abs(p.x))/19)
+      let chest=ribs*lift
+      let x=p.x*(1+chest*0.024)
+      let z=p.z+lift*0.19+chest*(0.62+0.057*p.z)
+      let h=p.y-lift*0.88-chest*0.38
+      let depth=z*c-x*s
+      pos.append(.init(x:Double(cols)+0.5+2*magnification*(x*c+z*s),y:2*magnification*h+0.5,z:depth,
+        nx:p.nx*c+p.nz*s,ny:p.ny,nz:p.nz*c-p.nx*s))
+    }
+    var image=[UInt8](repeating:0,count:width*height)
+    var depth=[Double](repeating:-100,count:image.count)
+    for (ia,ib,ic) in mesh.faces {
+      let p=pos[ia],q=pos[ib],r=pos[ic]
+      let x0=max(1,Int(ceil(min(p.x,q.x,r.x)))),x1=min(width-2,Int(floor(max(p.x,q.x,r.x))))
+      let y0=max(1,Int(ceil(min(p.y,q.y,r.y)))),y1=min(height-2,Int(floor(max(p.y,q.y,r.y))))
+      if x0>x1 || y0>y1 {continue}
+      let ax=q.x-p.x,ay=q.y-p.y,bx=r.x-p.x,by=r.y-p.y,den=ax*by-ay*bx
+      if abs(den)<0.000001 {continue}
+      for y in y0...y1 {
+        let dy=Double(y)-p.y
+        for x in x0...x1 {
+          let dx=Double(x)-p.x,u=(dx*by-dy*bx)/den,v=(dy*ax-dx*ay)/den,w=1-u-v
+          if u < -0.000001 || v < -0.000001 || w < -0.000001 {continue}
+          let i=y*width+x,d=p.z*w+q.z*u+r.z*v
+          if d<=depth[i] {continue}
+          depth[i]=d
+          let nx=p.nx*w+q.nx*u+r.nx*v,ny=p.ny*w+q.ny*u+r.ny*v,nz=p.nz*w+q.nz*u+r.nz*v
+          let left=mesh.vertices[ia],right=mesh.vertices[ib],end=mesh.vertices[ic]
+          let vx=left.x*w+right.x*u+end.x*v
+          let vz=left.z*w+right.z*u+end.z*v
+          let h=left.y*w+right.y*u+end.y*v,a=abs(vx)
+          // Broad key light, narrow reflected light and a soft rim keep the
+          // sculpted surfaces legible in the six existing turquoise tones.
+          let norm=1/max(0.001,sqrt(nx*nx+ny*ny+nz*nz))
+          let lx=nx*norm,ly=ny*norm,lz=nz*norm
+          let key=max(0,0.50*lz-0.62*lx-0.60*ly)
+          let fill=max(0,0.15*lz+0.75*lx-0.47*ly)
+          let rim=max(0,1-abs(lz))
+          let edge=max(0,0.9*lx-0.24*ly-0.44*lz)
+          let spec=max(0,0.86*lz-0.31*lx-0.40*ly)
+          let fourth=spec*spec*spec*spec
+          let light=0.53*key+0.08*fill+0.28*fourth*fourth*fourth+0.57*rim*rim+0.40*edge
+          let level=min(6,1+Int(light*5.8))
+          var mark=0
+          if vz>8 && h>41 && h<70 && a<17 {
+            let r2=vx*vx+(h-55)*(h-55)
+            if r2<4.41 {mark=2}
+            else if r2<10.56 {mark=3}
+            else if r2<20.25 {mark=4}
+            else if (h-55)*(h-55)/97+(a-9)*(a-9)/30<1 {mark=1}
+          } else if h>193 {mark=5}
+          image[i]=UInt8(level|(mark<<3))
         }
       }
     }
-    loft([
-      [1, 0, 0, 2, 4], [3, 0, 0, 7, 8], [7, 0, 0, 9, 11], [13, 0, 1, 9, 11], [18, 0, 2, 8, 10],
-      [23, 0, 5, 5, 7], [25, 0, 6, 3, 5],
-    ])
-    loft([[12, 0, 11, 1, 1], [17, 0, 12, 2, 3], [19, 0, 11, 1, 1]])
-    loft(
-      [
-        [17, 0, 0, 6, 6], [28, 0, 0, 7, 7], [32, 0, 0, 16, 9], [36, 0, 0, 23, 11],
-        [44, 0, 0, 23, 14], [51, 0, 0, 21, 14], [62, 0, 0, 17, 11], [70, 0, 0, 16, 10],
-        [81, 0, -1, 19, 13], [90, 0, -2, 20, 14], [98, 0, -1, 16, 11], [103, 0, 0, 5, 5],
-      ], chest: true)
-    loft(
-      [
-        [34, 21, 0, 4, 5], [38, 24, 0, 8, 8], [44, 26, 0, 8, 9], [50, 30, 0, 6, 7],
-        [58, 34, 0, 6, 7], [67, 38, -1, 5, 5], [74, 42, 0, 5.5, 6], [83, 47, 2, 4, 4],
-        [91, 51, 4, 3, 3], [98, 54, 5, 4, 3], [107, 59, 6, 2, 2], [109, 60, 6, 1, 1],
-      ], paired: true)
-    loft([[92, 49, 5, 1, 1], [98, 49, 7, 1.5, 2], [101, 50, 8, 1, 1]], paired: true)
-    loft(
-      [
-        [86, 10, -1, 10, 11], [97, 11, 0, 11, 14], [108, 12, 1, 10, 13], [120, 14, 2, 8, 10],
-        [137, 16, 3, 6, 7], [143, 16, 3, 6, 7], [148, 17, 1, 5, 6], [158, 18, -1, 7, 9],
-        [166, 19, -2, 6, 8], [180, 20, -2, 4, 5], [189, 21, -1, 3.5, 4], [194, 21, 1, 4, 6],
-        [199, 22, 5, 5, 11], [202, 23, 6, 5, 12], [204, 23, 6, 4, 11],
-      ], paired: true, feet: true)
-    return result
-  }()
-  static func render(_ angle: Double, expansion: Double = 0) -> [UInt8] {
-    let c = cos(angle)
-    let s = sin(angle)
-    var image = [UInt8](repeating: 0, count: 136 * 208)
-    var depth = [Double](repeating: -100, count: image.count)
-    for p in mesh {
-      let movement = p.rib * expansion
-      let lateral = p.x * (1 + movement * 0.058)
-      let anterior = p.z + movement * (0.6 + p.z * 0.102)
-      let x = 68 + Int((lateral * c + anterior * s).rounded())
-      let z = anterior * c - lateral * s
-      let i = p.y * 136 + x
-      if z <= depth[i] { continue }
-      depth[i] = z
-      let edge = p.nz * c - p.nx * s
-      let light = p.nx * c + p.nz * s
-      let level =
-        edge < 0.38
-        ? 5
-        : ((p.y + Int((z * 0.34).rounded())) % 5 == 0
-          ? 4 : (p.contour ? 3 : (light < -0.25 ? 3 : 1)))
-      let tag = p.region == 1 && (x + p.y) % 2 != 0 ? UInt8(0) : p.region
-      image[i] = UInt8(level) | (tag << 3)
-    }
-    for i in 136..<(image.count - 136) where image[i] > 0 {
-      if depth[i - 1] < depth[i] - 4 || depth[i + 1] < depth[i] - 4 || depth[i - 136] < -90
-        || depth[i + 136] < -90
-      {
-        image[i] = (image[i] & 248) | 6
+    var result=[UInt8](repeating:0,count:cols*rows)
+    for y in 2..<(rows-2) {
+      for x in 2..<(cols-2) {
+        let top=2*y*width+2*x
+        let q=image[top]|image[top+1]|image[top+width]|image[top+width+1]
+        if q==0 {continue}
+        var sum=0, tag:UInt8=0
+        for offset in [0,1,width,width+1] {
+          let i=top+offset
+          let pixel=image[i]
+          if pixel==0 {continue}
+          let z=depth[i]
+          let lit=Int(pixel&7)
+          var level=lit
+          if depth[i-1]<z-3 || depth[i+1]<z-3 || depth[i-width]<z-3 || depth[i+width]<z-3 {
+            level=6
+          } else {
+            var cover=0
+            for step in [-4,4,-4*width,4*width] where depth[i+step]>z+1.2 {cover+=1}
+            // Bend horizontal lines around the actual visible surface, not
+            // the bounding box. Sample the line at both subpixel heights so
+            // it slides across the chest smoothly instead of flashing.
+            let phase=(Double(i/width)*0.5+0.34*z*magnification)/4.5
+            let stripe=max(0,1-abs(phase-phase.rounded())*5.0)
+            let base=0.7+0.26*Double(lit)
+            let light=base+stripe*(2.35+0.29*Double(lit))-Double(cover)*0.37
+            level=min(6,max(1,Int(light.rounded())))
+          }
+          sum+=level
+          let area=pixel>>3
+          if area != 0 && (tag==0 || area<tag) {tag=area}
+        }
+        if sum>0 {
+          result[y*cols+x]=UInt8(max(1,(sum+2)/4))|(tag<<3)
+        }
       }
     }
-    return image
+    return result
   }
 }

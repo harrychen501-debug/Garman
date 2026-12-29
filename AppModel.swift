@@ -186,6 +186,7 @@ final class AppModel: ObservableObject {
     @Published var menuPresented = false
     @Published var requestedUpdatePane = false
     var menuPopoverSize = CGSize.zero
+    var previewProfileRendered = false
 
     init() {
         L10n.language = language

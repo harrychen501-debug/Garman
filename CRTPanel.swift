@@ -46,31 +46,31 @@ extension Instrument {
       intent: .defaultIntent)!
   }
   fileprivate var image: Image {
-    Image(decorative: Self.bitmap(pixels, width: 352), scale: 2).interpolation(.none)
+    Image(decorative: Self.bitmap(pixels, width: columns), scale: 2).interpolation(.none)
   }
 }
 
 private struct Scanner: View {
+  let large:Bool
   let active: Bool
   let heart: Double?
   let respiration: Double?
   let energy: Double?
   let stepped: Date?
+  let snapshot: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var angle = 0.0
   @State private var last = Date()
   @State private var dragging: Double?
   var body: some View {
-    TimelineView(.animation(minimumInterval: 0.085, paused: !active || reduceMotion)) { tick in
-      picture(tick.date)
-        .onChange(of: tick.date) { _, now in
-          if !reduceMotion && dragging == nil {
-            angle += min(0.15, max(0, now.timeIntervalSince(last))) * Double.pi / 18
-          }
-          last = now
-        }
+    Group {
+      if snapshot {
+        picture(Date(timeIntervalSinceReferenceDate:0.14),previewAngle:CommandLine.arguments.contains("--side-showcase") ? Double.pi*0.34:0)
+      } else {
+        animation
+      }
     }
-    .frame(width: 204, height: 312).contentShape(Rectangle())
+    .frame(width:CGFloat(ScanBody.width(large))*1.5,height:CGFloat(ScanBody.height(large))*1.5).contentShape(Rectangle())
     .gesture(
       DragGesture(minimumDistance: 0).onChanged { g in
         if dragging == nil { dragging = angle }
@@ -82,13 +82,24 @@ private struct Scanner: View {
     .help("拖动可旋转人体")
     .accessibilityLabel("三维人体")
   }
-  private func picture(_ date: Date) -> Image {
+  private var animation:some View {
+    TimelineView(.animation(minimumInterval: 0.085, paused: !active || reduceMotion)) { tick in
+      picture(tick.date)
+        .onChange(of: tick.date) { _, now in
+          if !reduceMotion && dragging == nil {
+            angle += min(0.15, max(0, now.timeIntervalSince(last))) * Double.pi / 18
+          }
+          last = now
+        }
+    }
+  }
+  private func picture(_ date: Date,previewAngle:Double?=nil) -> Image {
     let f = BodyFeedback(
       seconds: date.timeIntervalSinceReferenceDate, heart: heart, respiration: respiration,
       energy: energy, stepAge: stepped.map { date.timeIntervalSince($0) },
       reduceMotion: reduceMotion)
-    let pixels = ScanBody.render(angle, expansion: f.expansion).map(f.ink)
-    return Image(decorative: Instrument.bitmap(pixels, width: 136, transparent: true), scale: 2)
+    let pixels = ScanBody.render(previewAngle ?? angle, expansion: f.expansion,large:large).map(f.ink)
+    return Image(decorative: Instrument.bitmap(pixels, width: ScanBody.width(large), transparent: true), scale: 2)
       .interpolation(.none)
   }
 }
@@ -98,6 +109,7 @@ private struct MetricHintBubble: View {
   let text: String
   let anchor: CGRect
   let viewport: CGFloat
+  var canvas:CGFloat=528
 
   private struct Label: View, Equatable {
     let text: String
@@ -123,7 +135,7 @@ private struct MetricHintBubble: View {
 
   var body: some View {
     let width = min(336, Instrument.width(text) + 15)
-    let x = min(516 - CGFloat(width) * 1.5, max(12, anchor.minX))
+    let x = min(canvas - 12 - CGFloat(width) * 1.5, max(12, anchor.minX))
     let below = anchor.maxY + 3
     let y = below + 33 <= viewport ? below : max(0, anchor.minY - 36)
     return Label(text: text, width: width).equatable()
@@ -134,6 +146,8 @@ private struct MetricHintBubble: View {
 }
 
 private struct LiveMetricHints: View {
+  let screen:ScreenTimeline?
+  @State private var inspection:(side:Int,column:Int)?
   let extra: [Int]
   let height: CGFloat
   let active: Bool
@@ -153,13 +167,17 @@ private struct LiveMetricHints: View {
 
   private var zones: [Zone] {
     var result = (0..<6).map { i in
-      Zone(i == 2 ? "HRV" : Instrument.labels[i], i < 3 ? 14 : 256,
+      Zone(i == 2 ? "HRV" : Instrument.labels[i], i < 3 ? Instrument.homeLeft : Instrument.homeRight,
            76 + (i % 3) * 78, i < 3 ? 85 : 82, 50, chart: 20)
     }
+    if screen != nil {
+      result.append(Zone("屏幕使用",Instrument.homeLeft,Instrument.screenLabelY,92,46,chart:13))
+      result.append(Zone("连续工作",Instrument.homeRight,Instrument.screenLabelY,92,46,chart:13))
+    }
     for (r, group) in [Instrument.totals, extra].enumerated() where !group.isEmpty {
-      let pitch = 324 / group.count
+      let pitch = (Instrument.homeWidth-28) / group.count
       for (col, i) in group.enumerated() {
-        result.append(Zone(Instrument.labels[i], 14 + col * pitch, 310 + r * 57, pitch, 57))
+        result.append(Zone(Instrument.labels[i], 14 + col * pitch, Instrument.screenTop + (screen != nil ? Instrument.screenRows:0) + r * Instrument.homeRow, pitch, Instrument.homeRow))
       }
     }
     return result
@@ -172,22 +190,43 @@ private struct LiveMetricHints: View {
         Color.clear.frame(width: item.rect.width, height: item.rect.height)
           .contentShape(Rectangle())
           .onHover { inside in
-            if inside && active { selected = item.id }
+            if inside && active { inspection=nil;selected = item.id }
             else if selected == item.id { selected = nil }
           }
           .accessibilityHidden(true)
           .offset(x: item.rect.minX, y: item.rect.minY)
       }
-    }
-    .frame(width: 528, height: height, alignment: .topLeading)
-    .overlay(alignment: .topLeading) {
-      if active, let item = regions.first(where: { $0.id == selected }) {
-        let anchor = CGRect(x: item.rect.minX, y: item.rect.minY,
-                            width: item.rect.width, height: item.rect.height + item.chart)
-        MetricHintBubble(text: Instrument.metricExplanation(item.id), anchor: anchor, viewport: height)
+      if screen != nil {
+        ForEach(0..<2,id: \.self) {side in
+          let edge=side==0 ? Instrument.homeLeft:Instrument.homeRight
+          Color.clear.frame(width:CGFloat(TrendGrid.count)*1.5,height:19.5)
+            .contentShape(Rectangle())
+            .onContinuousHover {phase in
+              if case let .active(point)=phase, active {
+                selected=nil
+                let column=Int(point.x/1.5)
+                if inspection?.side != side || inspection?.column != column {inspection=(side,column)}
+              }else if inspection?.side==side {inspection=nil}
+            }.accessibilityHidden(true)
+            .offset(x:CGFloat(edge)*1.5,y:CGFloat(Instrument.screenLabelY+46-Instrument.headerHeight)*1.5)
+        }
       }
     }
-    .onChange(of: active) { _, visible in if !visible { selected = nil } }
+    .frame(width: CGFloat(Instrument.homeWidth)*1.5, height: height, alignment: .topLeading)
+    .overlay(alignment: .topLeading) {
+      if active,let cursor=inspection,let screen,
+         let label=(cursor.side==0 ? screen.day:screen.hour).caption(cursor.column) {
+        let x=cursor.side==0 ? Instrument.homeLeft:Instrument.homeRight
+        let y=Instrument.screenLabelY+46-Instrument.headerHeight
+        let rect=CGRect(x:CGFloat(x)*1.5,y:CGFloat(y)*1.5,width:123,height:19.5)
+        MetricHintBubble(text:label,anchor:rect,viewport:height,canvas:CGFloat(Instrument.homeWidth)*1.5)
+      } else if active, let item = regions.first(where: { $0.id == selected }) {
+        let anchor = CGRect(x: item.rect.minX, y: item.rect.minY,
+                            width: item.rect.width, height: item.rect.height + item.chart)
+        MetricHintBubble(text: Instrument.metricExplanation(item.id), anchor: anchor, viewport: height,canvas:CGFloat(Instrument.homeWidth)*1.5)
+      }
+    }
+    .onChange(of: active) { _, visible in if !visible { selected = nil;inspection=nil } }
     .onChange(of: extra) { _, _ in selected = nil }
   }
 }
@@ -242,19 +281,19 @@ private struct BoardViewport: View {
       rail.overlay(alignment: .topLeading) {
         let reading = hit
         if active, let line = reading.map({ warning == nil ? $0 : "旧记录 " + $0 }) ?? warning {
-          YesterdayBoard.readout(line).image
-            .frame(width: reading == nil ? 180 : 414, height: 36, alignment: .leading).clipped()
+          YesterdayBoard.readout(line,columns:board.panel.columns).image
+            .frame(width: reading == nil ? 180 : CGFloat(board.panel.columns-76)*1.5, height: 36, alignment: .leading).clipped()
             .accessibilityLabel(line)
             .allowsHitTesting(false).offset(y: 1.5)
         }
       }
-      content.frame(width: 528, height: viewport, alignment: .topLeading)
+      content.frame(width: CGFloat(board.panel.columns)*1.5, height: viewport, alignment: .topLeading)
         .overlay(alignment: .topLeading) {
           if let cell, let hint = board.hint(x: cell.x, y: cell.y) {
             let anchor = CGRect(
               x: CGFloat(hint.x) * 1.5, y: CGFloat(hint.y - 64) * 1.5 + origin,
               width: CGFloat(hint.w) * 1.5, height: CGFloat(hint.h) * 1.5)
-            MetricHintBubble(text: hint.text, anchor: anchor, viewport: viewport)
+            MetricHintBubble(text: hint.text, anchor: anchor, viewport: viewport,canvas:CGFloat(board.panel.columns)*1.5)
           }
         }
         .contentShape(Rectangle())
@@ -281,10 +320,10 @@ private struct BoardFace: View, Equatable {
       && lhs.height == rhs.height
   }
   var body: some View {
-    let rows = board.panel.pixels.count / Instrument.width - YesterdayBoard.footerHeight
+    let rows = board.panel.pixels.count / board.panel.columns - YesterdayBoard.footerHeight
     func image(_ range: Range<Int>) -> Image {
-      let cells = board.panel.pixels[(range.lowerBound * Instrument.width)..<(range.upperBound * Instrument.width)]
-      return Image(decorative: Instrument.bitmap(Array(cells), width: Instrument.width), scale: 2)
+      let cells = board.panel.pixels[(range.lowerBound * board.panel.columns)..<(range.upperBound * board.panel.columns)]
+      return Image(decorative: Instrument.bitmap(Array(cells), width: board.panel.columns), scale: 2)
         .interpolation(.none)
     }
     let railHeight = CGFloat(64 - Instrument.headerHeight) * 1.5
@@ -297,6 +336,8 @@ private struct BoardFace: View, Equatable {
 }
 
 private struct ReviewScope: Equatable {
+  let rejected:Set<String>
+  let sleep:[String:SleepWindow]
   let device: String?
   let connected: Bool
   let link: Date?
@@ -309,6 +350,7 @@ private struct ReviewRequest: Equatable {
   let scope: ReviewScope
   let active: Bool
   let transferring: Bool
+  let morningMinute: Int?
   let extra: [Int]
 }
 
@@ -469,12 +511,31 @@ private struct ReviewSnapshot {
   }
 }
 
+// The hit area is wider than the ink. It lives inside the two gutters,
+// independent of the scroll position or the selected dashboard page.
+private struct ChatFoldHandle:View {
+  let close:()->Void
+  @State private var hovered=false
+  private static let normal=Instrument.chatHandle(false).image
+  private static let lit=Instrument.chatHandle(true).image
+  var body:some View {
+    Button(action:close) {
+      (hovered ? Self.lit:Self.normal)
+        .frame(width:34,height:50).contentShape(Rectangle())
+    }.buttonStyle(.plain).onHover{hovered=$0}
+      .accessibilityLabel("收起对话").help("收起对话")
+  }
+}
+
 @MainActor struct CRTPanel: View {
   @ObservedObject var model: AppModel
   @ObservedObject private var band: WatchBluetooth
   @ObservedObject private var updater: PulseUpdater
   @StateObject private var chat = ConversationModel()
-  @State private var focusedChat = false
+  @ObservedObject private var profileSources=ProfileSources.shared
+  @State private var chatOpen = false
+  @State private var unseen = false
+  private let dashboardWidth=CGFloat(Instrument.homeWidth)*1.5
   @State private var pinned = false
   let onPin:(Bool)->Void
   let onDismiss: () -> Void
@@ -485,6 +546,7 @@ private struct ReviewSnapshot {
   @State private var step = StepFeedback()
   @State private var demoStep: Date?
   @State private var yesterday = false
+  @State private var healthOpen = false
   @State private var snapshot: ReviewSnapshot?
   @State private var demoRevision = UUID()
   @State private var now = Date()
@@ -502,8 +564,10 @@ private struct ReviewSnapshot {
     _tab = State(initialValue: !model.preview && !model.bluetooth.hasSavedWatch ? 2 : -1)
     if model.preview && PulseRuntime.isDevelopmentBuild {
       let args=CommandLine.arguments
-      _focusedChat=State(initialValue:args.contains("--expanded-showcase"))
+      let conversations=["conversation","report","expanded","long","verbose","note","retry","search","habit"]
+      _chatOpen=State(initialValue:conversations.contains{args.contains("--"+$0+"-showcase")})
       _yesterday=State(initialValue:args.contains("--history-showcase"))
+      _healthOpen=State(initialValue:args.contains("--profile-showcase"))
       _disconnected=State(initialValue:args.contains("--offline-showcase"))
       _mode=State(initialValue:args.contains("--active-showcase") ? .moving : args.contains("--missing-showcase") ? .missing : args.contains("--change-showcase") ? .change : .resting)
       if args.contains("--link-showcase") {_tab=State(initialValue:2)}
@@ -516,15 +580,25 @@ private struct ReviewSnapshot {
   }
   private var reviewScope: ReviewScope {
     ReviewScope(
+      rejected: chat.scope==band.reviewArchiveID ? chat.facts.dismissedSleep ?? []:[],
+      sleep: chat.scope==band.reviewArchiveID ? chat.facts.sleep ?? [:]:[:],
       device: model.preview ? nil : band.reviewArchiveID,
       connected: band.isConnected, link: band.connectedSince,
       window: ReviewWindow(yesterdayOf: Date()), generation: model.localHistoryGeneration,
       maintaining: model.isClearingReadingHistory || model.isMaintainingLocalStorage)
   }
   private var request: ReviewRequest {
-    ReviewRequest(
-      scope: reviewScope, active: yesterday && model.menuPresented && !model.preview,
-      transferring: band.isTransferringFiles, extra: extra)
+    let active = yesterday && model.menuPresented && !model.preview
+    // While the board stays open, refresh only when an actual new minute of
+    // morning energy arrives. A redraw or a keep-alive must not read 57 days.
+    var minute: Int?
+    if active, let at = model.energyReading(at:Date())?.stamp,
+       Calendar.current.isDateInToday(at), Calendar.current.component(.hour,from:at) < 12 {
+      minute = Int(at.timeIntervalSince1970 / 60)
+    }
+    return ReviewRequest(
+      scope: reviewScope, active: active,
+      transferring: band.isTransferringFiles, morningMinute: minute, extra: extra)
   }
   private var projection: YesterdayBoard? {
     // Gate rendering synchronously, even before the replacement task has started.
@@ -542,8 +616,10 @@ private struct ReviewSnapshot {
     let root = AppPaths.root
     let stamp = Date()
     let work = Task.detached(priority: .userInitiated) {
-      let archive = try ReviewArchive.load(
+      var archive = try ReviewArchive.load(
         root: root, device: device, now: stamp, zone: scope.window.zone, lookback: 57)
+      archive.confirmedSleep=scope.sleep
+      archive.dismissedSleep=scope.rejected
       try Task.checkCancellation()
       var warning: String?
       if archive.failedFiles > 0 || archive.invalidRows {
@@ -553,7 +629,7 @@ private struct ReviewSnapshot {
       } else if !archive.yesterday.hasData {
         warning = "昨日缺测"
       }
-      return YesterdayBoard(archive, extra: key.extra, notice: warning)
+      return YesterdayBoard(archive, extra: key.extra, notice: warning,wide:true)
     }
     let result = await withTaskCancellationHandler(
       operation: { await work.result }, onCancel: { work.cancel() })
@@ -639,13 +715,17 @@ private struct ReviewSnapshot {
     model.preview ? mode.plot(i) : buckets(i, t).mapValues(\.value)
   }
   private var hasUpdate: Bool { !model.preview && updater.installable }
-  private var screenHeight: CGFloat {
-    if yesterday {
-      let board = model.preview ? YesterdayBoard.demo : projection
-      let rows = board.map { $0.panel.pixels.count / Instrument.width }
-      return CGFloat(rows ?? YesterdayBoard.height(extra: extra)) * 1.5
+  private var showScreen:Bool {
+    model.preview || (chat.scope != nil && chat.scope==ConversationModel.identity(model) && chat.facts.mac)
+  }
+  private var dashboardHeight:CGFloat {
+    CGFloat(Instrument.homeFooterY+(extra.isEmpty ? 0:Instrument.homeRow)+(showScreen ? Instrument.screenRows:0))*1.5
+  }
+  private var availableWidth:CGFloat {
+    if model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview") {
+      return CommandLine.arguments.contains("--compact-showcase") ? 1000:1400
     }
-    return CGFloat(Instrument.height + (extra.isEmpty ? 0 : 57)) * 1.5
+    return max(480,(NSScreen.main?.visibleFrame.width ?? 1280)-32)
   }
   private var availableHeight: CGFloat {
     if model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview") {
@@ -653,40 +733,47 @@ private struct ReviewSnapshot {
     }
     return max(460, (NSScreen.main?.visibleFrame.height ?? 850) - 36)
   }
-  private var drawerHeight: CGFloat {
-    guard tab >= 0 else { return 0 }
-    let extraRoom = availableHeight - screenHeight
-    let expanded = tab == 2 && linked && !model.preview
-    return expanded ? min(236, max(182, extraRoom)) : min(180, max(116, extraRoom))
+  private var drawerHeight:CGFloat {
+    guard tab>=0 && !healthOpen else{return 0}
+    let expanded=tab==2 && linked && !model.preview
+    let space=availableHeight-dashboardHeight
+    return expanded ? min(236,max(182,space)):min(180,max(116,space))
   }
-  private var panelHeight: CGFloat {
-    guard yesterday else { return screenHeight }
-    let limit = min(screenHeight, availableHeight - drawerHeight)
-    // End the first screen on a whole row, keeping the next group title with its data.
-    let footer = YesterdayBoard.footerHeight
-    let edge = Int(limit / 1.5) - footer
-    let board = model.preview ? YesterdayBoard.demo : projection
-    let breaks = board?.rowEdges ?? YesterdayBoard.edges(extra: extra.count)
-    guard let stop = breaks.last(where: { $0 <= edge }), edge - stop < 40 else { return limit }
-    return CGFloat(stop + footer) * 1.5
+  // Switching pages leaves both panes anchored. The historical board scrolls
+  // inside the same height. Extra rows and settings get their own space.
+  private var pageHeight:CGFloat {
+    if yesterday {return dashboardHeight - 54 - PanelSpace.edge}
+    return dashboardHeight - 54
   }
-  private var pageHeight: CGFloat { panelHeight - (yesterday ? 91.5 : 109.5) }
+  private var streamLabel: String? {
+    guard !model.preview else { return nil }
+    switch band.dataState {
+    case .waiting: return "等数据"
+    case .opening: return "连接中"
+    case .quiet: return "已暂停"
+    case .retrying: return "重连中"
+    case .receiving, .offline: return nil
+    }
+  }
   private func header() -> some View {
-    var grid = Instrument(36)
+    var grid = Instrument(36,columns:Instrument.homeWidth)
     grid.header(
       connected: linked, demo: model.preview, battery: battery,
-      charging: !model.preview && band.batteryCharging == true)
+      charging: !model.preview && band.batteryCharging == true, pending: streamLabel,showChatEntry:!chatOpen)
+    if !chatOpen {grid.conversationEntry(unread:unseen)}
+    let dx=Instrument.homeWidth-Instrument.width-(chatOpen ? 0:72)
     let power = (linked ? battery : nil).map { "，电量 \($0)%" } ?? ""
     return ZStack(alignment: .topLeading) {
-      grid.image.accessibilityLabel((linked ? "CIRQA 已连接" : "CIRQA 已断开") + power)
-      hit("手环连接", 273, 0, 37, 35) { choose(2) }
-      hit("退出程序", 311, 0, 39, 35) { choose(4) }
-    }.frame(width: 528, height: 54)
+      grid.image.accessibilityLabel((model.preview ? (linked ? "CIRQA 已连接" : "CIRQA 已断开") : band.dataStatus) + power)
+      hit("手环连接", 273+dx, 0, 37, 35) { choose(2) }
+      hit("退出程序", 311+dx, 0, 39, 35) { choose(4) }
+      if !chatOpen {hit("展开对话",Instrument.homeWidth-70,0,70,35) {chatOpen=true}}
+    }.frame(width: dashboardWidth, height: 54)
   }
   private func section(_ grid: Instrument) -> Image {
-    let a = Instrument.headerHeight * 352
-    let b = grid.pixels.count - 37 * 352
-    return Image(decorative: Instrument.bitmap(Array(grid.pixels[a..<b]), width: 352), scale: 2)
+    let a = Instrument.headerHeight * grid.columns
+    let b = grid.pixels.count - 37 * grid.columns
+    return Image(decorative: Instrument.bitmap(Array(grid.pixels[a..<b]), width: grid.columns), scale: 2)
       .interpolation(.none)
   }
   private func bodyBatteryTime(_ now:Date) -> String? {
@@ -695,7 +782,7 @@ private struct ReviewSnapshot {
   }
   private func todayFace() -> some View {
     let t = Date()
-    var grid = Instrument(Instrument.height + (extra.isEmpty ? 0 : 57))
+    var grid = Instrument(Int(dashboardHeight/1.5)+37,columns:Instrument.homeWidth)
     let values = Instrument.ids.indices.map { i -> String in
       guard let v = live(i) else { return "" }
       return String(format: i == 1 ? "%.1f" : "%.0f", locale: Locale(identifier: "en_US_POSIX"), v)
@@ -705,19 +792,20 @@ private struct ReviewSnapshot {
       values: values, plots: (0..<6).map { $0 == 2 ? [:] : samples($0, t) }, connected: linked,
       demo: model.preview,
       tab: tab, variability: variability, extra: extra, battery: battery, batteryTime: bodyBatteryTime(t), date: date,
-      mode: model.preview ? mode.label : nil, update: hasUpdate)
+      mode: model.preview ? mode.label : nil, update: hasUpdate,screen:screenUse)
     let spoken = (Instrument.visible + extra).filter { !values[$0].isEmpty }.map {
       Instrument.labels[$0] + values[$0] + Instrument.units[$0]
     }
     let details =
       (linked ? variability.spoken + "，" : "手环已断开，") + spoken.joined(separator: "，")
-    return section(grid).accessibilityLabel(details)
+    let mac=screenUse.map{"，今天屏幕使用约 "+ProfileDay.duration($0.total)+"，连续工作 "+ProfileDay.duration($0.continuous)} ?? ""
+    return section(grid).accessibilityLabel(details+mac)
   }
   @ViewBuilder
   private func reviewFace() -> some View {
     let active = yesterday && model.menuPresented
     if model.preview {
-      BoardFace(board: YesterdayBoard.demo, revision: demoRevision, active: active, warning: nil, height: pageHeight)
+      BoardFace(board: YesterdayBoard.desktop, revision: demoRevision, active: active, warning: nil, height: pageHeight)
         .equatable()
     } else if let snapshot, let projection {
       BoardFace(board: projection, revision: snapshot.revision, active: active, warning: snapshot.warning, height: pageHeight)
@@ -726,7 +814,7 @@ private struct ReviewSnapshot {
       let scope = reviewScope
       let info = snapshot?.scope == scope ? snapshot?.warning : nil
       let note = scope.maintaining ? "本机记录整理中" :
-        scope.device == nil ? "请先连接手环" : info ?? "读取中…"
+        scope.device == nil ? (band.isConnected ? "等待手环回应" : "请先连接手环") : info ?? "读取中…"
       PanelNotes.render(PanelNotes.rows(note)).image.accessibilityLabel(note).offset(y: 60)
     }
   }
@@ -744,15 +832,13 @@ private struct ReviewSnapshot {
     tab = -1
     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) { yesterday = back }
   }
+  private var figureBox:CGRect {
+    let w=CGFloat(ScanBody.width(showScreen))*1.5
+    return CGRect(x:(dashboardWidth-w)/2,y:CGFloat(Instrument.homeFigureY-Instrument.headerHeight)*1.5,
+                  width:w,height:CGFloat(ScanBody.height(showScreen))*1.5)
+  }
   private func canSlide(_ value: DragGesture.Value) -> Bool {
-    if !yesterday
-      && CGRect(
-        x: 162, y: CGFloat(Instrument.figureY - Instrument.headerHeight) * 1.5, width: 204,
-        height: 312
-      ).contains(value.startLocation)
-    {
-      return false
-    }
+    if !yesterday && figureBox.contains(value.startLocation) {return false}
     return abs(value.translation.width) > abs(value.translation.height) * 1.4
   }
   private var swipe: some Gesture {
@@ -760,7 +846,7 @@ private struct ReviewSnapshot {
       .updating($sliding) { value, shift, _ in
         if canSlide(value) {
           let dx = value.translation.width
-          shift = min(528, max(-528, dx * (yesterday == (dx < 0) ? 1 : 0.09)))
+          shift = min(dashboardWidth, max(-dashboardWidth, dx * (yesterday == (dx < 0) ? 1 : 0.09)))
         }
       }.onEnded { value in
         if canSlide(value) && abs(value.translation.width) > 48 {
@@ -804,39 +890,41 @@ private struct ReviewSnapshot {
       ForEach(0..<6, id: \.self) { i in
         Color.clear.frame(width: 123, height: 30).contentShape(Rectangle())
           .help(explanation(i)).accessibilityHidden(true)
-          .offset(x: i < 3 ? 21 : 384, y: CGFloat(126 - Instrument.headerHeight + (i % 3) * 78) * 1.5)
+          .offset(x: CGFloat(i < 3 ? Instrument.homeLeft : Instrument.homeRight)*1.5, y: CGFloat(126 - Instrument.headerHeight + (i % 3) * 78) * 1.5)
       }
-      LiveMetricHints(extra: extra, height: pageHeight, active: model.menuPresented && !yesterday)
-    }.frame(width: 528, height: pageHeight, alignment: .topLeading)
+      LiveMetricHints(screen:screenUse,extra: extra, height: pageHeight, active: model.menuPresented && !yesterday)
+    }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
   }
 
   private var todayPane: some View {
     ZStack(alignment: .topLeading) {
       todayFace()
       Scanner(
-        active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
-        energy: live(4), stepped: model.preview ? demoStep : step.flashedAt
+        large:showScreen,active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
+        energy: live(4), stepped: model.preview ? demoStep : step.flashedAt,
+        snapshot:model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview")
       )
-      .offset(x: 162, y: CGFloat(Instrument.figureY - Instrument.headerHeight) * 1.5)
+      .offset(x:figureBox.minX,y:figureBox.minY)
       metricHelp
-      if hasUpdate { hit("可用更新", 264, 0, 88, 28) { choose(3) } }
-      hit("昨日", 0, 0, 76, 28) { changeDay(true) }
-      if model.preview { hit("切换静息、活动、缺测和恢复波动", 238, 0, 114, 28) { changeDemo() } }
-    }.frame(width: 528, height: pageHeight, alignment: .topLeading)
+      if hasUpdate { hit("可用更新", Instrument.homeWidth-58, 0, 58, 28) { choose(3) } }
+      hit("昨日", 0, 0, 54, 28) { changeDay(true) }
+      hit("健康档案", Instrument.homeWidth/2-40,Instrument.profileY(showScreen)-5-Instrument.headerHeight,80,21) { tab = -1; healthOpen = true }
+      if model.preview { hit("切换静息、活动、缺测和恢复波动", Instrument.homeWidth-114, 0, 114, 28) { changeDemo() } }
+    }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
   }
   private var reviewPane: some View {
     ZStack(alignment: .topLeading) {
       reviewFace()
-      hit("实时", 276, 0, 76, 28) { changeDay(false) }
-    }.frame(width: 528, height: pageHeight, alignment: .topLeading)
+      hit("实时", Instrument.homeWidth-76, 0, 76, 28) { changeDay(false) }
+    }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
   }
   private var pages: some View {
     ZStack(alignment: .topLeading) {
-      reviewPane.offset(x: (yesterday ? 0 : -528) + sliding)
+      reviewPane.frame(width:dashboardWidth).offset(x: (yesterday ? 0 : -dashboardWidth) + sliding)
         .allowsHitTesting(yesterday).accessibilityHidden(!yesterday)
-      todayPane.offset(x: (yesterday ? 528 : 0) + sliding)
+      todayPane.offset(x: (yesterday ? dashboardWidth : 0) + sliding)
         .allowsHitTesting(!yesterday).accessibilityHidden(yesterday)
-    }.frame(width: 528, height: pageHeight).contentShape(Rectangle()).clipped()
+    }.frame(width: dashboardWidth, height: pageHeight).contentShape(Rectangle()).clipped()
       .simultaneousGesture(swipe)
       .background(PanelSwipe(move: changeDay))
   }
@@ -849,12 +937,8 @@ private struct ReviewSnapshot {
       return
     }
     guard i==2 || (i==3 && !yesterday) else {return}
+    healthOpen=false
     tab=tab==i ? -1:i
-  }
-  private func boardLegend() -> some View {
-    var grid = Instrument(YesterdayBoard.footerHeight)
-    grid.boardKey(at: 0)
-    return grid.image.accessibilityLabel("日内青色为直连，黄色为补录，白色为最后一笔")
   }
   private var bar: some View {
     var grid = Instrument(25)
@@ -893,18 +977,24 @@ private struct ReviewSnapshot {
             .padding(.horizontal, 22).frame(maxWidth: .infinity, alignment: .leading)
         }
       }
-    }.font(.custom("Fusion-Pixel-10px-Prop-zh-Hans-Regular", size: 15)).tint(.mint)
+    }.font(PanelType.body).tint(.mint)
   }
   @ViewBuilder private var controls: some View {
     if tab == 2 {
       HStack {
-        Text(band.status)
+        Text(band.dataStatus).lineLimit(1)
         Spacer()
         if linked {
+          if band.mayRetryLink(at:now) {
+            Button("重试") { band.maintainLink(at: Date(), manual:true) }
+          } else {
           Button(band.isTransferringFiles ? "同步中…" : "同步记录") { model.syncRecentActivity() }
             .disabled(band.alarmBusy || !band.canSyncFiles || model.hasActiveFileOperations || model.isMaintainingLocalStorage || model.isClearingReadingHistory)
             .help("通过蓝牙读取手环已保存的运动和监测文件")
+          }
           Button("断开") { band.disconnect() }
+        } else if band.dataState == .retrying {
+          Button("取消重连") { band.disconnect() }
         } else {
           if band.hasSavedWatch { Button("重连") { band.reconnectSaved() } }
           Button("搜索") { band.beginPairing() }.disabled(band.isScanning || band.isConnecting)
@@ -918,7 +1008,7 @@ private struct ReviewSnapshot {
         }
         if band.batteryCharging == true { Text("手环正在充电").foregroundStyle(.mint) }
         if !band.transferStatus.isEmpty {
-          Text(band.transferStatus).foregroundStyle(.mint).lineLimit(2)
+          Text(band.mayRetryLink(at:now) ? "还没收到手环的数据，可点重试。" : band.transferStatus).foregroundStyle(.mint).lineLimit(2)
         }
       } else {
         Text(band.bluetoothStatus)
@@ -946,40 +1036,63 @@ private struct ReviewSnapshot {
     step = StepFeedback()
     chat.activate(model,mode:mode,online:linked)
   }
-  private var focusMode:Bool {focusedChat && !yesterday && tab<0}
-  private var chartSpace:CGFloat {
-    if focusMode {return 54}
-    return yesterday ? panelHeight : panelHeight-55.5
+  private var screenUse:ScreenTimeline? {
+    guard showScreen else{return nil}
+    let stamp=model.preview ? InstrumentDemo.time:now
+    let day=ProfileFacts.key(stamp,zone:model.preview ? InstrumentDemo.zone:.current)
+    let sample=chat.facts.days[day] ?? ProfileDay()
+    return ScreenTimeline(sample,at:stamp,zone:model.preview ? InstrumentDemo.zone:.current)
   }
-  private var conversationHeight: CGFloat {
-    min(focusMode ? 866:356, max(274,availableHeight-chartSpace))
-  }
-  private var conversation:some View {
-    ConversationPane(chat:chat, model:model, mode:mode, online:linked,
-                     expanded:$focusedChat, pinned:$pinned, onPin:onPin)
-      .frame(width:528,height:conversationHeight)
-  }
-  var body: some View {
-    let available = availableHeight
-    let base = chartSpace
-    let space = tab>=0 ? drawerHeight : yesterday ? 0 : conversationHeight
-    let natural = CGSize(width: 528, height: base + space)
-    let scale = min(1, available / natural.height)
-    let size = CGSize(
-      width: (natural.width * scale).rounded(.up), height: (natural.height * scale).rounded(.up))
-    let pending = request
-    VStack(spacing: 0) {
+  private var dashboard:some View {
+    VStack(spacing:0) {
       header()
-      if !focusMode { pages }
-      if yesterday { boardLegend().frame(width:528,height:37.5) }
-      if tab >= 0 { drawer.frame(width:528,height:space,alignment:.topLeading) }
-      else if !yesterday { conversation }
+      if healthOpen {
+        HealthProfileView(model:model,chat:chat,device:band.reviewArchiveID,
+          syncing:band.isTransferringFiles,day:date,pin:{sticky in onPin(sticky || pinned)},
+          close:{healthOpen=false})
+          .id(model.localHistoryGeneration).id(band.reviewArchiveID)
+          .frame(width:dashboardWidth,height:dashboardHeight-54)
+      } else {
+        pages
+        if yesterday {Color.clear.frame(height:PanelSpace.edge).accessibilityHidden(true)}
+        if tab>=0 {drawer.frame(width:528,height:drawerHeight,alignment:.topLeading)}
+      }
+    }.frame(width:dashboardWidth,height:dashboardHeight+drawerHeight,alignment:.top)
+  }
+  private var sideWidth:CGFloat {
+    max(396,min(486,availableWidth-dashboardWidth-1))
+  }
+  private var canvasSize:CGSize {
+    let width=dashboardWidth + (chatOpen ? sideWidth+1 : 0)
+    return CGSize(width:width,height:dashboardHeight+drawerHeight)
+  }
+  private func panes(_ natural:CGSize)->some View {
+    HStack(alignment:.top,spacing:0) {
+      dashboard
+      if chatOpen {
+        Rectangle().fill(ChatInk.rule).frame(width:1,height:natural.height)
+        ConversationPane(chat:chat,model:model,mode:mode,online:linked,
+            expanded:$chatOpen,pinned:$pinned,onPin:onPin)
+          .frame(width:sideWidth,height:natural.height)
+      }
     }
+    .overlay(alignment:.leading) {
+      if chatOpen {
+        ChatFoldHandle {chatOpen=false}
+          .offset(x:dashboardWidth+0.5-17)
+      }
+    }
+    .onChange(of:chatOpen) {_,visible in if visible {unseen=false;chat.suggest(model,mode:mode,online:linked)}}
+    .onChange(of:chat.items.last?.id) {old,new in
+      if !chatOpen,old != nil,new != nil,chat.items.last?.kind == .observation {unseen=true}
+    }
+    .onChange(of:chat.scope){_,_ in unseen=false}
     .frame(width: natural.width, height: natural.height)
     .background(Color(red: 5 / 255, green: 12 / 255, blue: 14 / 255))
-    .scaleEffect(scale, anchor: .topLeading).frame(
-      width: size.width, height: size.height, alignment: .topLeading
-    )
+  }
+  private func menu(_ natural:CGSize,scale:CGFloat,size:CGSize)->some View {
+    panes(natural).scaleEffect(scale,anchor:.topLeading)
+      .frame(width:size.width,height:size.height,alignment:.topLeading)
     .onAppear {
       now = Date()
       onSize(size)
@@ -990,7 +1103,7 @@ private struct ReviewSnapshot {
     .onChange(of: size) { _, s in onSize(s) }
     .onChange(of: model.requestedUpdatePane,initial:true) { _, requested in
       guard requested else{return}
-      yesterday=false
+      yesterday=false;healthOpen=false
       tab=3
       model.requestedUpdatePane=false
     }
@@ -1001,6 +1114,16 @@ private struct ReviewSnapshot {
         chat.activate(model,mode:mode,online:linked)
       }
     }
+  }
+  var body:some View {
+    let natural=canvasSize
+    let scale:CGFloat=min(1,min(availableHeight/natural.height,availableWidth/natural.width))
+    let size=CGSize(width:ceil(natural.width*scale),height:ceil(natural.height*scale))
+    let pending=request
+    menu(natural,scale:scale,size:size)
+    .onChange(of:profileSources.conversationRevision){_,_ in if model.menuPresented && !model.preview {chat.refreshObservations()}}
+    .onChange(of:chat.memory){_,_ in if !model.preview {profileSources.refresh(force:true)}}
+    .onChange(of:profileSources.revision){_,_ in if model.menuPresented && !model.preview {chat.reloadFacts()}}
     .onChange(of: model.metrics[.steps]?.timestamp) { _, _ in observeSteps() }
     .onChange(of: band.reviewArchiveID) { _, _ in resetScope() }
     .onChange(of: band.connectedSince) { _, _ in resetScope() }
@@ -1010,7 +1133,7 @@ private struct ReviewSnapshot {
       if model.menuPresented && !model.preview { now = t }
     }
     .onReceive(Timer.publish(every: 90, on: .main, in: .common).autoconnect()) { _ in
-      if model.menuPresented && !yesterday && tab<0 {chat.suggest(model,mode:mode,online:linked)}
+      if model.menuPresented && chatOpen {chat.suggest(model,mode:mode,online:linked)}
     }
     .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in chat.cancel() }
     .task(id: pending) { await load(pending) }

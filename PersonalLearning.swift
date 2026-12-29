@@ -5,6 +5,7 @@ import Foundation
 struct ConversationRecall: Sendable {
   var transcript = ""
   var events = [PersonalEvent]()
+  var profile = [String]()
   // Infer presentation preferences only from comparable, explicitly rated
   // answers. No old health conclusion is carried forward as a profile.
   static func preferredStyle(_ votes:[(Int,String)]) -> String {
@@ -56,6 +57,8 @@ struct PersonalEvent: Sendable {
   let day:Date
   let key:String
   let yes:Bool
+  // Only an explicit "just now" has a usable time for a brief live change.
+  var recentStatement:Date? = nil
 
   // Only convert clear, first-person statements to observations. Other text
   // remains searchable conversation context. Absence of a log is never "no".
@@ -149,22 +152,46 @@ extension PersonalAnalysis {
   }
   /// Compare independent, explicitly labelled dates to the following
   /// morning's results. Rebuild on every request, including all counterexamples.
+  struct Comparison:Sendable,Equatable {
+    let name:String,unit:String
+    let withEvent:Double,without:Double
+    let yesCount:Int,noCount:Int,pairs:Int
+    let changed:Bool
+  }
+  struct Behavior:Sendable {
+    let topic:String
+    var sameMorning:Bool { topic=="睡醒有精神" }
+    let counts:(yes:Int,no:Int)
+    let results:[Comparison]
+    let summary:String?
+  }
   static func learned(_ events:[PersonalEvent],in book:ReviewArchive) -> [String] {
+    Array(comparisons(events,in:book).compactMap(\.summary).prefix(4))
+  }
+  static func comparisons(_ events:[PersonalEvent],in book:ReviewArchive) -> [Behavior] {
     guard !events.isEmpty else {return []}
     var cal=Calendar(identifier:.gregorian);cal.timeZone=book.zone
     var days=[String:[Date:Set<Bool>]]()
-    for e in events where e.day < book.today.window.start {
+    let first=book.day(56).window.start
+    for e in events where e.day >= first && e.day < book.today.window.end {
+      let same=e.key=="睡醒有精神"
+      guard same ? e.day>first:e.day<book.today.window.start else {continue}
       days[e.key,default:[:]][e.day,default:[]].insert(e.yes)
     }
-    var findings=[String]()
+    var findings=[Behavior]()
     for topic in days.keys.sorted() {
       guard let group=days[topic] else {continue}
+      let waking=topic=="睡醒有精神"
+      let labels=group.values.filter{$0.count==1}
+      guard !labels.isEmpty else {continue}
+      var results=[Comparison](),companions=[(Comparison,Set<Date>)]()
+      var summary:String?
       var differences=[String](),differenceDays=[Set<Date>]()
       var parallel=[(String,Set<Date>)]()
       for (key,name,unit) in [("sleepScore","睡眠总分","%"),("nightHRV","整晚 HRV"," ms"),("dayRestingHR","静息心率"," bpm")] {
         var yes=[Double](),no=[Double](),dated=[(Date,Bool,Double)]()
         for (day,labels) in group where labels.count==1 {
-          guard let next=cal.date(byAdding:.day,value:1,to:day),
+          guard let next=cal.date(byAdding:.day,value:waking ? 0:1,to:day),
                 let obs=book.days[next]?.last[key],obs.date<=book.now else {continue}
           dated.append((day,labels.contains(true),obs.value))
           if labels.contains(true) {yes.append(obs.value)} else {no.append(obs.value)}
@@ -177,7 +204,9 @@ extension PersonalAnalysis {
         // support. Do not turn a missing result into evidence of similarity.
         if abs(a-b)<1,let a1=q(yes,0.25),let a3=q(yes,0.75),
            let b1=q(no,0.25),let b3=q(no,0.75),max(a1,b1)<=min(a3,b3),
-           closePairs(dated,calendar:cal,direction:0) != nil {
+           let pairs=closePairs(dated,calendar:cal,direction:0) {
+          companions.append((Comparison(name:name,unit:unit,withEvent:a,without:b,
+                           yesCount:yes.count,noCount:no.count,pairs:pairs,changed:false),Set(dated.map{$0.0})))
           let comparable="\(name)中位数接近，有 \(n(a))\(unit)（\(yes.count)天），无 \(n(b))\(unit)（\(no.count)天）"
           parallel.append((comparable,Set(dated.map{$0.0})))
           continue
@@ -194,16 +223,22 @@ extension PersonalAnalysis {
         }
         guard stable(yes,b,dir),stable(no,a,-dir),
               let pairs=closePairs(dated,calendar:cal,direction:dir) else{continue}
+        results.append(Comparison(name:name,unit:unit,withEvent:a,without:b,
+                          yesCount:yes.count,noCount:no.count,pairs:pairs,changed:true))
         differenceDays.append(Set(dated.map{$0.0}))
         differences.append("\(name)中位数，有 \(n(a))\(unit)（\(yes.count)天），无 \(n(b))\(unit)（\(no.count)天）。另按相隔一周内匹配 \(pairs) 对日期，至少三分之二方向一致")
       }
       if !differences.isEmpty {
         let similar=parallel.filter {item in differenceDays.allSatisfy{$0==item.1}}.map{$0.0}
         let counter=similar.isEmpty ? "":"。同一组日期里，"+similar.joined(separator:"，")+"。不要把一项变化推广到整体"
-        findings.append("本人明确记录「\(topic)」与次日的对照。"+differences.joined(separator:"，")+counter+"。同日矛盾和未提及的日子剔除。仅为个人关联，仍有其他因素共同变化。")
+        let timing=waking ? "与当天早上的记录对照，分成醒来有精神和醒来仍累两组。":"与次日的对照。"
+        summary="本人明确记录「\(topic)」"+timing+differences.joined(separator:"，")+counter+"。同日矛盾和未提及的日子剔除。仅为个人关联，仍有其他因素共同变化。"
+        results += companions.filter{item in differenceDays.allSatisfy{$0 == item.1}}.map{$0.0}
       }
+      let yes = labels.filter{$0.contains(true)}.count
+      findings.append(Behavior(topic:topic,counts:(yes,labels.count-yes),results:results,summary:summary))
     }
-    return Array(findings.prefix(4))
+    return findings
   }
 }
 

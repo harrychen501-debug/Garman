@@ -33,7 +33,8 @@ private enum RuntimeStateWriter {
             "automaticFileSync": autoSync,
             "bandReadOnReconnect": bluetooth.bandArchiveID != nil,
             "archiveSamplesInScope": bandHistory.counts,
-            "watchConnectionStatus": bluetooth.status,
+            "watchConnectionStatus": bluetooth.dataStatus,
+            "bandDataState": bluetooth.dataState.rawValue,
             "fileChannelReady": bluetooth.canSyncFiles,
             "developerRunning": developer.running,
             "developerApplying": developer.isApplying,
@@ -100,5 +101,10 @@ private enum RuntimeStateWriter {
             "recentEvents": events.prefix(12).map(\.message)
         ]
         RuntimeStateWriter.write(state, to: PulseLocalControl.statusURL)
+        // An isolated render exits as soon as its image is captured. Finish
+        // this one queued write before the process can terminate.
+        if preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview") {
+            RuntimeStateWriter.queue.sync {}
+        }
     }
 }

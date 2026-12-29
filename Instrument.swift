@@ -14,6 +14,17 @@ enum LampFont {
       for i in stride(from: 0, to: bytes.count - 34, by: 35) {
         glyphs[UInt16(bytes[i]) + UInt16(bytes[i + 1]) * 256] = Array(bytes[i + 2..<i + 35])
       }
+      // The typeface's stock vertical arrows extend beyond its numerals.
+      // Use short matching lamps in detail rows and the hover readout.
+      let shaft:[UInt8]=n==12 ? [32,112,248,32,32,32,32]:n==10 ? [32,112,248,32,32]:[64,224,64,64]
+      for arrow:UInt16 in [0x2191,0x2193] {
+        var shape=[UInt8](repeating:0,count:33)
+        shape[0]=n==8 ? 5:7
+        for (j,bits) in (arrow==0x2191 ? shaft:Array(shaft.reversed())).enumerated() {
+          shape[1+2*((n==8 ? 2:3)+j)]=bits
+        }
+        glyphs[arrow]=shape
+      }
       fonts[n] = glyphs
     }
     return fonts
@@ -53,14 +64,33 @@ struct Instrument: Sendable {
   static let demo = InstrumentDemo.resting.values
   static let report = InstrumentDemo.resting.report
   static let width = 352
+  // The Mac timers share the side columns with live readings. The scan,
+  // foot ring, profile text and their interactive regions move as one.
+  static let homeWidth=436
+  static let homeShift=(homeWidth-width)/2
+  static let homePitch=(homeWidth-28)/4
+  static let homeLeft=14+(homePitch-85)/2
+  static let homeRight=14+3*homePitch+(homePitch-82)/2
+  static let screenTop=312
+  static let screenLabelY=310
+  static let homeRow=59
+  static let homeFooterY=screenTop+homeRow+6
+  static let totalsTop=310
+  static let screenRows=homeWidth-homeFooterY
+  static let homeFigureY=pageTop+11
+  static func profileY(_ tall:Bool)->Int {screenTop+(tall ? screenRows:0)-24}
+  let columns:Int
   var pixels: [UInt8]
-  init(_ h: Int = 404) { pixels = Array(repeating: 0, count: 352 * h) }
+  init(_ h: Int = 404,columns:Int=352) {
+    self.columns=columns
+    pixels = Array(repeating: 0, count: columns * h)
+  }
   mutating func dot(_ x: Int, _ y: Int, _ ink: Int) {
-    if x >= 0 && x < 352 && y >= 0 && y * 352 + x < pixels.count {
-      pixels[y * 352 + x] = UInt8(ink)
+    if x >= 0 && x < columns && y >= 0 && y * columns + x < pixels.count {
+      pixels[y * columns + x] = UInt8(ink)
     }
   }
-  mutating func rule(_ y: Int) { for x in 14..<338 { dot(x, y, 1) } }
+  mutating func rule(_ y: Int) { for x in 14..<(columns-14) { dot(x, y, 1) } }
   static func width(_ text: String, _ size: Int = 10) -> Int {
     text.utf16.reduce(0) { $0 + Int(LampFont.glyph($1, size)[0]) }
   }
@@ -155,13 +185,16 @@ struct Instrument: Sendable {
     values: [String], plots: [[Int: Double]], connected: Bool, demo: Bool,
     tab: Int, variability: LiveHRV.Display, extra: [Int] = [], battery: Int? = nil,
     charging: Bool = false, batteryTime: String? = nil,
-    date: ReviewWindow = DayReview.example.window, mode: String? = nil, update: Bool = false
+    date: ReviewWindow = DayReview.example.window, mode: String? = nil, update: Bool = false,
+    screen:ScreenTimeline?=nil
   ) {
-    header(connected: connected, demo: demo, battery: battery, charging: charging)
+    header(connected: connected, demo: demo, battery: battery, charging: charging,showChatEntry:columns==Self.homeWidth)
     dateRail(date, yesterday: false, mode: mode, update: update)
     let icons = Self.metricIcons
+    let margin = (columns-Self.width)/2
+    let wide=columns==Self.homeWidth
     for i in 0..<6 {
-      let edge = i < 3 ? 14 : 256
+      let edge = wide ? (i<3 ? Self.homeLeft:Self.homeRight) : (i<3 ? 14:256)
       let y = 76 + (i % 3) * 78
       let ink = Self.metricInk[i]
       let title = i == 2 ? "HRV" : Self.labels[i]
@@ -181,35 +214,86 @@ struct Instrument: Sendable {
         available: i < 3 ? 85 : 82)
       plot(i == 2 ? variability.plot : plots[i], edge, y + 52, connected ? ink : 14, metric: i)
     }
+    let large=wide && screen != nil
+    let originY=wide ? Self.homeFigureY:Self.figureY
+    let radius=large ? 85.0:66.0
     for i in 0..<120 {
       let a = Double(i) * Double.pi / 60
       let r = Double(i % 5 == 0 ? 4 : 1)
       for j in 0..<Int(r) {
         dot(
-          176 + Int((66 - Double(j)) * cos(a)), Self.figureY + 108 + Int((66 - Double(j)) * sin(a)),
+          176 + margin + Int((radius - Double(j)) * cos(a)), originY + (large ? 138:108) + Int((radius - Double(j)) * sin(a)),
           i % 5 == 0 ? 14 : 1)
       }
     }
     for i in 0..<110 {
       let a = Double(i) * Double.pi / 55
-      dot(176 + Int(40 * cos(a)), Self.figureY + 203 + Int(5 * sin(a)), 2)
+      dot(176 + margin + Int((large ? 51.0:40.0) * cos(a)), originY + (large ? 260:203) + Int((large ? 6.0:5.0) * sin(a)), 2)
     }
-    rule(310)
-    // The bottom strip spans the same 324 columns as the header and footer.
+    let foot=wide ? Self.profileY(large):295
+    center("健康档案",columns/2-4,foot,7)
+    for i in 0...4 {
+      dot(columns/2+23+i,foot+1+i,7)
+      dot(columns/2+23+i,foot+9-i,7)
+    }
+    if wide,let screen {
+      screenUse(screen,top:Self.screenLabelY)
+    }
+    let start=wide ? Self.screenTop+(screen==nil ? 0:Self.screenRows) : Self.totalsTop
+    rule(start)
+    // Keep all totals evenly spaced, independent of the live chart width.
     for (r, group) in [Self.totals, extra].enumerated() where !group.isEmpty {
-      let pitch = 324 / group.count
-      let top = 310 + r * 57
+      let pitch = (columns-28) / group.count
+      let top = start + r * (wide ? Self.homeRow:57)
       if r != 0 { rule(top) }
       for (col, i) in group.enumerated() {
         let x = 14 + pitch / 2 + col * pitch
-        center(Self.labels[i], x, top + 6, 10)
+        center(Self.labels[i], x, top + (wide ? 7:6), 10)
         let value = values[i].isEmpty ? "--" : values[i]
         let scale = max(1, min(2, (pitch - 6) / max(1, Self.width(value, 12))))
-        let baseline = top + 39
+        let baseline = top + (wide ? 40:39)
         center(value, x, baseline - 11 * scale + 1, i == 2 ? 15 : 9, 12, scale)
-        center(Self.units[i], x, top + 43, 10, 8)
+        center(Self.units[i], x, top + (wide ? 44:43), 10, 8)
       }
     }
-    actions(tab, extra.isEmpty ? 0 : 57)
+    if columns==Self.width { actions(tab, extra.isEmpty ? 0 : 57) }
+  }
+
+  // Two peer readings share the left and right columns with the sensor
+  // values. The middle remains free for the larger rotating scan and its link.
+  mutating func screenUse(_ screen:ScreenTimeline,top:Int=0) {
+    let monitor=[511,257,257,257,257,257,511,16,124]
+    let timer=[124,16,124,146,273,281,257,130,124]
+    for k in 0..<2 {
+      let edge=k==0 ? Self.homeLeft:Self.homeRight
+      let value=max(0,k==0 ? screen.total:screen.continuous)
+      let text=String(format:"%d:%02d",value/60,value%60)
+      let ink=k==0 ? 7:15
+      icon(k==0 ? monitor:timer,edge,top+1,ink)
+      leading(k==0 ? "屏幕使用":"连续工作",edge+14,top,9)
+      let range=Self.inkBounds(text,12)
+      let scale=min(3,92/max(1,range.high-range.low+1))
+      leading(text,edge,top+45-11*scale,ink,12,scale)
+      let track=k==0 ? screen.day:screen.hour
+      for x in track.dots.indices where track.dots[x] != nil {
+        dot(edge+x,top+52,ink)
+      }
+    }
+  }
+
+  // The divider control uses the same 3-pixel lamps as the header chevron.
+  static func chatHandle(_ hover:Bool)->Instrument {
+    var button=Instrument(24,columns:14)
+    for y in 0..<24 {
+      for x in 0..<14 {
+        let edge=x==0 || x==13 || y==0 || y==23
+        button.dot(x,y,edge ? (hover ? 7:14):(hover ? 16:0))
+      }
+    }
+    for row in 0..<10 {
+      let x=4+min(abs(row-4),abs(row-5))
+      button.dot(x,7+row,7)
+    }
+    return button
   }
 }
