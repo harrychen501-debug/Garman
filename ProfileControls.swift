@@ -284,7 +284,7 @@ struct ProfileChoice:ButtonStyle {
     } else {
       HStack(spacing:8) {
         if let current {
-          Text((current.partial ? "睡眠片段 ":"睡眠 ")+current.period(zone))
+          Text("睡眠 "+current.period(zone))
             .font(PanelType.small)
         }
         Spacer()
@@ -480,7 +480,7 @@ struct ProfileChoice:ButtonStyle {
       _=edit{$0.prompts.toggle()}
     }
     line
-    switchRow("屏幕使用时间",f.mac,"估算这台 Mac 的使用时间。锁屏、熄屏或连续 3 分钟没有操作就断开。对话和主动分析可参考时长。只统计时间，不用摄像头，不读取输入内容。"){
+    switchRow("屏幕使用时间",f.mac,"估算这台 Mac 的使用时间。锁屏、熄屏或连续 5 分钟没有操作就断开。对话和主动分析可参考时长。只统计时间，不用摄像头，不读取输入内容。"){
       saveSource{v in
         v.mac.toggle();v.macInChat=v.mac
         if !v.mac {for k in Array(v.days.keys){v.days[k]?.eraseMac()}}
@@ -518,10 +518,24 @@ struct ProfileChoice:ButtonStyle {
     HStack {
       title("室外天气")
       Spacer()
-      if f.city != nil {plain("关闭天气"){changeCity(nil)}}
+      if f.city != nil || f.followWeather==true {plain("关闭天气"){changeCity(nil)}}
+    }
+    switchRow("跟随位置",f.followWeather==true,"用Mac定位识别城市。天气服务只收到大致位置，和出行记录分开设置。"){
+      if f.followWeather==true {changeCity(nil)}
+      else {
+        saveSource{v in
+          v.followWeather=true
+          if !demo {v.city=nil;v.days[today]?.weather=nil}
+        }
+        if !demo {sources.requestWeatherLocation(for:scope,interactive:true)}
+      }
     }
     if let place=f.city {Text(place.name).font(PanelType.body)}
-    hint("搜索时发送城市名，选择后用城市的大致坐标向 Open-Meteo 取温湿度。不会发送手环和档案数据。")
+    if f.followWeather==true && !demo {
+      if !sources.weatherLocationNotice.isEmpty {hint(sources.weatherLocationNotice)}
+      plain("重新定位城市"){sources.requestWeatherLocation(for:scope,interactive:true)}
+    }
+    hint("手动选城市会关闭跟随位置。Open-Meteo只接收搜索词或城市的大致坐标。")
     HStack {
       TextField("输入城市名",text:$cityText).textFieldStyle(.plain).padding(8).overlay(Rectangle().stroke(ChatInk.rule))
         .onSubmit{searchCity()}.accessibilityLabel("城市名")
@@ -579,7 +593,7 @@ struct ProfileChoice:ButtonStyle {
   }
   private func changeCity(_ city:ProfilePlace?) {
     saveSource{v in
-      v.city=city
+      v.city=city;v.followWeather=false
       for k in Array(v.days.keys){v.days[k]?.weather=nil}
       if demo,city != nil {v.days[today,default:ProfileDay()].weather=ProfileWeather(stamp:now,celsius:23,humidity:62)}
     }

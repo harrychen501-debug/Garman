@@ -16,7 +16,8 @@ struct ConversationTurn: Identifiable, Equatable, Sendable {
   var excluded: Bool
   var revised: Bool
   var isQuestion: Bool { kind == .message || kind == .report }
-  var canRecall: Bool { !excluded && (kind == .note || reply != nil || revised || pinned) }
+  var isInquiry: Bool { kind == .observation && reply == nil }
+  var canRecall: Bool { !isInquiry && !excluded && (kind == .note || reply != nil || revised || pinned) }
 }
 
 /// SQLite is part of macOS. File names are derived solely from the confirmed
@@ -84,6 +85,10 @@ final class ConversationStore {
       try execute("CREATE INDEX IF NOT EXISTS eventTime ON turns(occurred)")
       try execute("CREATE TABLE IF NOT EXISTS options(name TEXT PRIMARY KEY,value INTEGER NOT NULL)")
       try execute("CREATE TABLE IF NOT EXISTS local_profile(id INTEGER PRIMARY KEY CHECK(id=1),json TEXT NOT NULL)")
+      // Only the last visible question can interpret a short reply. Older
+      // prompts remain ordinary, scrollable messages, never user evidence.
+      try execute("CREATE TABLE IF NOT EXISTS pending_inquiry(id INTEGER PRIMARY KEY CHECK(id=1),turn_id INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,json TEXT NOT NULL)")
+      try execute("CREATE TRIGGER IF NOT EXISTS interruptInquiry AFTER INSERT ON turns BEGIN DELETE FROM pending_inquiry; END")
       // A token represents a window or episode already submitted, even
       // when the model elects to stay silent. It never holds measurements.
       try execute("CREATE TABLE IF NOT EXISTS auto_checks(token TEXT PRIMARY KEY,stamp REAL NOT NULL,done INTEGER NOT NULL DEFAULT 0)")
@@ -167,6 +172,7 @@ final class ConversationStore {
     do {
       var value=try facts()
       try transform(&value)
+      if !value.prompts || resetTopics {try dismissInquiry()}
       if resetTopics {try execute("DELETE FROM local_topics")}
       let data=try JSONEncoder().encode(value)
       guard data.count<=8*1024*1024,let text=String(data:data,encoding:.utf8) else{throw Failure.storage}
@@ -181,8 +187,36 @@ final class ConversationStore {
     try integer("SELECT COUNT(*) FROM options WHERE name='recall' AND value=0") == 0
   }
   func setRecall(_ value:Bool) throws {
-    if !value {try execute("UPDATE auto_checks SET done=1 WHERE done=0")}
+    if !value {try dismissInquiry();try execute("UPDATE auto_checks SET done=1 WHERE done=0")}
     try execute("INSERT OR REPLACE INTO options(name,value) VALUES('recall',?)",[.number(value ? 1:0)])
+  }
+  func dismissInquiry() throws {try execute("DELETE FROM pending_inquiry")}
+  func pendingInquiry(at now:Date,zone:TimeZone)throws->DailyInquiry? {
+    guard try isRecallEnabled(),try facts().prompts else{return nil}
+    var result:DailyInquiry?
+    try execute("""
+      SELECT p.json FROM pending_inquiry p JOIN turns t ON p.turn_id=t.id
+      WHERE t.excluded=0 AND t.kind=3 AND t.reply IS NULL AND t.created<=?
+      AND t.id=(SELECT max(id) FROM turns)
+      """,[.instant(now)]) {row in
+      guard let ptr=sqlite3_column_text(row,0) else{return}
+      let question=try JSONDecoder().decode(DailyInquiry.self,from:Data(String(cString:ptr).utf8))
+      if question.id.hasPrefix(ProfileFacts.key(now,zone:zone)+"/") {result=question}
+    }
+    return result
+  }
+  @discardableResult func presentInquiry(_ question:DailyInquiry,at stamp:Date,after last:Int64?)throws->Bool {
+    var shown=false
+    try updateFacts {facts in
+      guard facts.prompts,!facts.surveys.contains(question.id),try isRecallEnabled(),
+        try page(limit:1).last?.id==last else{return}
+      let id=try append(question.text,kind:.observation,created:stamp)
+      let json=String(decoding:try JSONEncoder().encode(question),as:UTF8.self)
+      try execute("INSERT INTO pending_inquiry(id,turn_id,json) VALUES(1,?,?)",[.number(id),.text(json)])
+      facts.surveys.insert(question.id)
+      shown=true
+    }
+    return shown
   }
   func lastFollowUp(at now:Date,zone:TimeZone)throws->String? {
     guard try isRecallEnabled(),let turn=try page(limit:1).last,turn.canRecall,
@@ -382,7 +416,7 @@ extension ConversationStore {
     guard try isRecallEnabled() else {return .init()}
     let watermark=try integer("SELECT value FROM options WHERE name='ignoreRepliesThrough'")
     let args:[Value] = [.number(excluding),.instant(now)]
-    let visible = "WHERE id<>? AND occurred<=? AND excluded=0 AND (kind=2 OR reply IS NOT NULL OR pinned=1 OR revised=1)"
+    let visible = "WHERE id<>? AND occurred<=? AND excluded=0 AND NOT (kind=3 AND reply IS NULL) AND (kind=2 OR reply IS NOT NULL OR pinned=1 OR revised=1)"
     let recent = try list(visible + " ORDER BY id DESC LIMIT 6", args)
     let favorites = try list(visible + " AND (pinned=1 OR revised=1) ORDER BY id DESC LIMIT 12", args)
     let notes = try list(visible + " AND kind=2 ORDER BY occurred DESC LIMIT 6",args)

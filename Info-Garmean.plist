@@ -26,9 +26,9 @@
         <string>en</string>
     </array>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.1</string>
+    <string>2.2.2</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -44,9 +44,9 @@
     <key>NSBluetoothPeripheralUsageDescription</key>
     <string>通过蓝牙连接你的 Garmin 手环或手表，读取实时指标和运动健康文件。</string>
     <key>NSLocationUsageDescription</key>
-    <string>按你的选择，识别 Mac 随手环移动的情况，或为穿戴设备提供当地天气。分析出行时，地点坐标仅保存在本机。</string>
+    <string>按你的选择，识别当地城市并显示天气，或识别 Mac 随手环移动的情况。出行地点只保存在本机。</string>
     <key>NSLocationWhenInUseUsageDescription</key>
-    <string>按你的选择，识别 Mac 随手环移动的情况，或为穿戴设备提供当地天气。分析出行时，地点坐标仅保存在本机。</string>
+    <string>按你的选择，识别当地城市并显示天气，或识别 Mac 随手环移动的情况。出行地点只保存在本机。</string>
     <key>WristBeamDevelopmentBuild</key>
     <false/>
 </dict>

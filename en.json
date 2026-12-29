@@ -1352,6 +1352,7 @@
   "蓝牙通道正在被占用，请暂时断开手机的佳明连接再重试": "Bluetooth channel occupied; disconnect the phone's Garmin connection and retry",
   "蓝色为休息（0–25），黄色为低压力（26–50），橙色为中压力（51–75），红色为高压力（76–100）。灰色标记不可测，不能当成零压力。": "Blue: rest (0–25); yellow: low (26–50); orange: medium (51–75); red: high stress (76–100). Gray means unavailable, not zero stress.",
   "血氧": "SpO₂",
+  "血氧饱和": "SpO₂",
   "表电": "Battery",
   "表盘 ID 或佳明商店链接": "Watch face ID or Garmin store link",
   "表盘下载任务标识无效，请刷新下载任务": "The download task identifier is invalid. Refresh the download task.",

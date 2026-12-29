@@ -23,12 +23,34 @@ import Foundation
   @Published private(set) var canMark=false
   private weak var model:AppModel?
   private var clock:Timer?
+  private var idleCheck:Timer?
   private var breakObservers=[NSObjectProtocol]()
   private func breakScreenUse() {
-    guard let store,actual==device else{return}
-    let key=ProfileFacts.key(Date())
-    guard let f=try? store.facts(),f.mac,f.days[key]?.continuous != nil else{return}
+    idleCheck?.invalidate();idleCheck=nil
+    guard let store,actual==device,let f=try? store.facts(),f.mac else{return}
+    let stamp=Date()
+    let current=ProfileFacts.key(stamp)
+    let prior=ProfileFacts.key(Calendar.current.startOfDay(for:stamp).addingTimeInterval(-1))
+    let key=f.days[current]?.measuredAt != nil ? current:prior
+    guard f.days[key]?.continuous != nil else{return}
     if (try? store.updateFacts({$0.days[key]?.endUse()})) != nil {revision &+= 1}
+  }
+  // Daily totals still use minute bins. End a run at the actual input
+  // deadline, not at the sixth tick of an out-of-phase minute timer.
+  private func checkIdle(_ device:String) {
+    guard device==self.device,actual==device,let store,(try? store.facts().mac)==true else{
+      idleCheck?.invalidate();idleCheck=nil;return
+    }
+    guard Self.screenAvailable,let idle=Self.idleSeconds else{breakScreenUse();return}
+    let remaining=Double(ProfileDay.idleLimit*60)-idle
+    guard remaining>0 else{breakScreenUse();return}
+    if let check=idleCheck,check.isValid,check.fireDate.timeIntervalSinceNow<=remaining+0.1 {return}
+    idleCheck?.invalidate()
+    let check=Timer(timeInterval:max(0.1,remaining),repeats:false){[weak self] _ in
+      Task { @MainActor in self?.checkIdle(device) }
+    }
+    idleCheck=check
+    RunLoop.main.add(check,forMode:.common)
   }
   private func stopScreenObservers() {
     let center=NSWorkspace.shared.notificationCenter
@@ -38,6 +60,8 @@ import Foundation
   private var device:String?
   private var store:ConversationStore?
   private var lastCalendar=Date.distantPast
+  @Published private(set) var weatherLocationNotice=""
+  private var weatherLocation:WeatherLocation?
   private var lastForecast=Date.distantPast
   private var forecast:Task<Void,Never>?
   private var request=UUID()
@@ -72,7 +96,8 @@ import Foundation
   func detach() {
     stopScreenObservers();breakScreenUse()
     clock?.invalidate();clock=nil;forecast?.cancel();forecast=nil
-    endLocations();analyst.reset();analyst.onState=nil
+    idleCheck?.invalidate();idleCheck=nil
+    endWeatherLocation();endLocations();analyst.reset();analyst.onState=nil
     store=nil;device=nil;model=nil
   }
   private var actual:String? {
@@ -92,17 +117,22 @@ import Foundation
       return CGDisplayIsAsleep(id.uint32Value)==0
     }
   }
-  static func interacted(within seconds:TimeInterval)->Bool {
+  private static var idleSeconds:TimeInterval? {
     let actions:[CGEventType]=[.mouseMoved,.leftMouseDown,.rightMouseDown,.scrollWheel,.keyDown,.leftMouseDragged,.otherMouseDown]
-    return actions.contains {
-      let gap=CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:$0)
-      return gap.isFinite && gap>0 && gap<seconds
-    }
+    return actions.compactMap {type->TimeInterval? in
+      let gap=CGEventSource.secondsSinceLastEventType(.combinedSessionState,eventType:type)
+      return gap.isFinite && gap>0 ? gap:nil
+    }.min()
+  }
+  static func interacted(within seconds:TimeInterval)->Bool {
+    guard let gap=idleSeconds else{return false}
+    return gap<seconds
   }
   func refresh(force:Bool=false) {
     let key=actual
     if key != device {
-      endLocations();analyst.reset()
+      idleCheck?.invalidate();idleCheck=nil
+      endWeatherLocation();endLocations();analyst.reset()
       request=UUID();forecast?.cancel();forecast=nil;store=nil;device=key
       lastCalendar = .distantPast;lastForecast = .distantPast;notice=""
     }
@@ -117,6 +147,7 @@ import Foundation
       guard let store else{return}
       let saved=try store.facts()
       if force {notice=""}
+      if saved.mac {checkIdle(key)} else {idleCheck?.invalidate();idleCheck=nil}
       let plan=saved.calendar && (force || now.timeIntervalSince(lastCalendar)>900)
       var calendarDays=[String:Int]()
       if plan {
@@ -169,7 +200,13 @@ import Foundation
           try analyst.evaluate(model:model,device:key,db:store,facts:saved,now:now,zone:zone,travel:context)
         } catch {automaticStatus="主动分析暂时不可用。"}
       }
-      guard let city=saved.city,city.valid else{forecast?.cancel();forecast=nil;return}
+      if saved.followWeather==true {
+        requestWeatherLocation(for:key)
+        guard weatherLocation?.hasCity==true else{
+          request=UUID();forecast?.cancel();forecast=nil;return
+        }
+      } else if weatherLocation != nil {endWeatherLocation()}
+      guard let city=saved.city,city.valid else{forecast?.cancel();forecast=nil;request=UUID();return}
       if force {forecast?.cancel();forecast=nil;request=UUID()}
       guard forecast==nil,force || now.timeIntervalSince(lastForecast)>=1800 else{return}
       let token=UUID();request=token;lastForecast=now
@@ -179,7 +216,7 @@ import Foundation
           let result=try await ProfileWeatherService.current(city)
           guard let self,self.actual==key,self.request==token,!Task.isCancelled else{return}
           try store.updateFacts{facts in
-            guard facts.city==city else{return}
+            guard facts.city==city,facts.followWeather==saved.followWeather else{return}
             facts.days[ProfileFacts.key(result.stamp),default:ProfileDay()].weather=result
           }
           if self.notice==Self.weatherError {self.notice=""}
@@ -190,9 +227,111 @@ import Foundation
       }
     } catch {notice="本机档案暂时不可用。"}
   }
+  private func endWeatherLocation() {
+    weatherLocation?.stop();weatherLocation=nil;weatherLocationNotice=""
+  }
+  func requestWeatherLocation(for key:String,interactive:Bool=false) {
+    guard actual==key,device==key,let store,(try? store.facts().followWeather)==true else{return}
+    if weatherLocation==nil {
+      weatherLocation=WeatherLocation { [weak self] place,note in
+        guard let self,self.actual==key,self.device==key,let current=try? store.facts(),current.followWeather==true else{return}
+        self.weatherLocationNotice=note
+        guard let place else {
+          if self.weatherLocation?.hasCity != true {self.request=UUID();self.forecast?.cancel();self.forecast=nil}
+          return
+        }
+        if current.city==place {
+          if Date().timeIntervalSince(self.lastForecast)>=1800 {self.refresh()}
+          return
+        }
+        do {
+          try store.updateFacts{facts in
+            guard facts.followWeather==true else{return}
+            facts.city=place
+            facts.days[ProfileFacts.key(Date())]?.weather=nil
+          }
+          self.revision &+= 1
+          self.refresh(force:true)
+        } catch {self.weatherLocationNotice="城市未保存，稍后再试。"}
+      }
+    }
+    weatherLocation?.update(interactive:interactive)
+  }
   func requestCalendar() async ->Bool {
     do {return try await events.requestFullAccessToEvents()}
     catch {return false}
+  }
+}
+
+// Independent of journey tracking. A location fix never reaches the
+// conversation, route store or weather API. Only a rounded city area survives.
+@MainActor private final class WeatherLocation:NSObject,@preconcurrency CLLocationManagerDelegate {
+  private let manager=CLLocationManager()
+  private let geocoder=CLGeocoder()
+  private var last=Date.distantPast
+  private var waiting=false
+  private var token=UUID()
+  private var enabled=true
+  private(set) var hasCity=false
+  private let answer:(ProfilePlace?,String)->Void
+  init(answer:@escaping (ProfilePlace?,String)->Void) {
+    self.answer=answer
+    super.init()
+    manager.desiredAccuracy=kCLLocationAccuracyKilometer
+    manager.delegate=self
+  }
+  func stop() {
+    enabled=false;hasCity=false;token=UUID();manager.delegate=nil;manager.stopUpdatingLocation()
+    geocoder.cancelGeocode();waiting=false
+  }
+  func update(interactive:Bool) {
+    guard enabled else{return}
+    switch manager.authorizationStatus {
+    case .notDetermined:
+      if interactive {manager.requestWhenInUseAuthorization()}
+      answer(nil,"允许定位后自动识别城市，也可以直接搜索。")
+    case .denied,.restricted:
+      waiting=false;hasCity=false;token=UUID();geocoder.cancelGeocode()
+      answer(nil,"定位已关闭。可手动选城市，或在系统设置中允许定位。")
+    default:
+      let elapsed=Date().timeIntervalSince(last)
+      if waiting && elapsed<45 {return}
+      guard interactive || elapsed<0 || elapsed>=1800 || waiting else{return}
+      waiting=true;last=Date();token=UUID()
+      answer(nil,"正在识别城市…")
+      manager.requestLocation()
+    }
+  }
+  func locationManagerDidChangeAuthorization(_ manager:CLLocationManager) {
+    if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {last = .distantPast}
+    update(interactive:false)
+  }
+  func locationManager(_ manager:CLLocationManager,didFailWithError error:Error) {
+    guard enabled,waiting else{return}
+    waiting=false;last=Date().addingTimeInterval(-1500)
+    answer(nil,"暂时没有定位到城市，稍后自动重试。")
+  }
+  func locationManager(_ manager:CLLocationManager,didUpdateLocations locations:[CLLocation]) {
+    guard enabled,waiting else{return}
+    waiting=false
+    guard let fix=locations.last,(0...20000).contains(fix.horizontalAccuracy),
+          (-10...600).contains(Date().timeIntervalSince(fix.timestamp)),
+          let area=ProfilePlace.area(named:"当地",latitude:fix.coordinate.latitude,longitude:fix.coordinate.longitude) else{
+      last=Date().addingTimeInterval(-1500)
+      answer(nil,"这次定位不够准确，稍后自动重试。");return
+    }
+    let id=token
+    Task { @MainActor [weak self] in
+      guard let self,self.enabled,self.token==id else{return}
+      let mark=try? await self.geocoder.reverseGeocodeLocation(fix).first
+      guard self.enabled,self.token==id else{return}
+      var city=area
+      if let label=mark?.locality ?? mark?.subAdministrativeArea ?? mark?.administrativeArea,!label.isEmpty {
+        city.name=String(label.prefix(64))
+      }
+      self.hasCity=true
+      self.answer(city,"")
+    }
   }
 }
 
@@ -234,19 +373,19 @@ enum ProfileWeatherService {
     }
   }
   static func current(_ city:ProfilePlace)async throws ->ProfileWeather {
-    guard city.valid else{throw URLError(.badURL)}
+    guard city.valid,let city=ProfilePlace.area(named:city.name,latitude:city.latitude,longitude:city.longitude) else{throw URLError(.badURL)}
     let data=try await read("https://api.open-meteo.com/v1/forecast",query:["latitude":String(city.latitude),
-      "longitude":String(city.longitude),"current":"temperature_2m,relative_humidity_2m","timeformat":"unixtime"])
+      "longitude":String(city.longitude),"current":"temperature_2m,relative_humidity_2m,weather_code","timeformat":"unixtime"])
     return try decode(data,now:Date())
   }
   static func decode(_ data:Data,now:Date)throws->ProfileWeather {
-    struct Point:Decodable {let temperature_2m:Double;let relative_humidity_2m:Int;let time:Double}
+    struct Point:Decodable {let temperature_2m:Double;let relative_humidity_2m:Int;let time:Double;let weather_code:Int?}
     struct Response:Decodable {let current:Point}
     let item=try JSONDecoder().decode(Response.self,from:data).current
     let stamp=Date(timeIntervalSince1970:item.time)
     guard (-100...80).contains(item.temperature_2m),(0...100).contains(item.relative_humidity_2m),
           (0...7200).contains(now.timeIntervalSince(stamp)) else{throw URLError(.cannotDecodeContentData)}
-    return ProfileWeather(stamp:stamp,celsius:item.temperature_2m,humidity:item.relative_humidity_2m)
+    return ProfileWeather(stamp:stamp,celsius:item.temperature_2m,humidity:item.relative_humidity_2m,code:item.weather_code)
   }
 }
 

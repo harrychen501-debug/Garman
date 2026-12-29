@@ -43,14 +43,15 @@ struct Instrument: Sendable {
     "daily.vigorousIntensityMinutes", "floors", "activeTime", "trainingReadiness",
   ]
   static let labels = [
-    "平均心率", "呼吸频率", "心跳间隔", "SpO₂", "身体电量", "压力指数", "累计步数", "消耗热量", "剧烈运动", "楼层", "活动时间",
+    "平均心率", "呼吸频率", "心跳间隔", "血氧饱和", "身体电量", "压力指数", "累计步数", "消耗热量", "剧烈运动", "楼层", "活动时间",
     "训练准备度",
   ]
   static func liveLabel(_ i:Int)->String {
     if i==0 {return "实时心率"}
-    if i==2 {return "HRV"}
+    if i==2 {return "心率变异"}
     return labels[i]
   }
+  static func hrvBadge(_ text:String)->String {text.replacingOccurrences(of:"覆盖 ",with:"")}
   static let units = [
     "bpm", "brpm", "ms", "%", "%", "%", "steps", "kcal", "min", "floors", "min",
     "%",
@@ -191,10 +192,10 @@ struct Instrument: Sendable {
     tab: Int, variability: LiveHRV.Display, extra: [Int] = [], battery: Int? = nil,
     charging: Bool = false, batteryTime: String? = nil,
     date: ReviewWindow = DayReview.example.window, mode: String? = nil, update: Bool = false,
-    screen:ScreenTimeline?=nil,compactBody:Bool=false
+    screen:ScreenTimeline?=nil,compactBody:Bool=false,weather:ProfileWeather?=nil
   ) {
     header(connected: connected, demo: demo, battery: battery, charging: charging)
-    dateRail(date, yesterday: false, mode: mode, update: update)
+    dateRail(date, yesterday: false, mode: mode, update: update,weather:weather)
     let icons = Self.metricIcons
     let margin = (columns-Self.width)/2
     let wide=columns==Self.homeWidth
@@ -208,7 +209,7 @@ struct Instrument: Sendable {
       icon(icons[i], edge - first, y + 1, ink)
       leading(title, edge + 14, y, 9)
       if i == 2 && connected && !demo && !variability.badge.isEmpty {
-        leading(variability.badge, edge + 37, y + 2, 10, 8)
+        leading(Self.hrvBadge(variability.badge), edge + 58, y + 2, 10, 8)
       }
       if i == 4,connected,let stamp=batteryTime,!values[i].isEmpty {
         leading(stamp,edge+59,y+2,10,8)

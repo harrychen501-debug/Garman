@@ -117,7 +117,7 @@ import SwiftUI
         if !h.initialDays.isEmpty {
           HStack(spacing:0) {
             subtle("日期").frame(width:71,alignment:.leading)
-            subtle("记录时长").frame(width:90,alignment:.leading)
+            subtle("睡眠时长").frame(width:90,alignment:.leading)
             ForEach(["心率","压力","呼吸频率"],id:\.self) {name in
               subtle(name).frame(maxWidth:.infinity,alignment:.trailing)
             }

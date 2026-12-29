@@ -56,7 +56,7 @@ extension Instrument {
     rule(35)
   }
   mutating func dateRail(
-    _ day: ReviewWindow, yesterday: Bool, mode: String? = nil, update: Bool = false, centerTitle: String? = nil
+    _ day: ReviewWindow, yesterday: Bool, mode: String? = nil, update: Bool = false, centerTitle: String? = nil,weather:ProfileWeather?=nil
   ) {
     let y = 44
     if yesterday {
@@ -70,7 +70,25 @@ extension Instrument {
       }
     }
     let date = (yesterday ? "昨日   " : "") + day.dateLabel(yesterday: yesterday)
-    center(centerTitle ?? date, columns/2, y, yesterday ? 11 : 9)
+    if !yesterday,let weather {
+      let label=weather.compact
+      let margin=max(16,(update ? Self.width("可用更新"):mode.map{Self.width($0)} ?? 0)+20)
+      let total=Self.width(date)+28+Self.width(label)
+      if total+2*margin<=columns {
+        let start=(columns-total)/2
+        leading(date,start,y,9)
+        let x=start+Self.width(date)+15
+        let sky:[Int]
+        switch weather.code ?? -1 {
+        case 0:sky=[16,130,56,68,325,68,56,130,16]
+        case 45,48:sky=[0,0,254,0,127,0,254,0,0]
+        case 51...99:sky=[56,68,130,257,511,0,68,136,0]
+        default:sky=[0,56,68,130,257,257,254,0,0]
+        }
+        icon(sky,x,y+1,weather.code==0 ? 11:7)
+        leading(label,x+13,y,9)
+      } else {center(date,columns/2,y,9)}
+    } else {center(centerTitle ?? date, columns/2, y, yesterday ? 11 : 9)}
     rule(63)
   }
   enum KeyState: String, CaseIterable { case idle, hover, down }

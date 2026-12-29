@@ -350,7 +350,8 @@ extension InstrumentDemo {
       for m in 0..<end {
         let cycle=m%92
         let remStart=69+Int((load*5+rest*4).rounded())
-        record("stage",m,cycle<21 ? 3:cycle>remStart ? 4:2)
+        let deepEnd=20+Int((rest*4-load*2).rounded())
+        record("stage",m,cycle<deepEnd ? 3:cycle>remStart ? 4:2)
         guard m%3==0 else{continue}
         record("heartRate",m,heart+2+round(2*sin(Double(m)/11)))
         record("respiration",m,13.0-0.35*rest+0.25*cos(Double(m)/19))
@@ -381,7 +382,7 @@ extension InstrumentDemo {
     let today = book.today.window.start
     // One night across two calendar dates, including short periods awake.
     let wake = today.addingTimeInterval(455*60)
-    for (key,score) in [("sleepScore",87.0),("sleepQuality",86.0),("sleepRecovery",89.0),("nightHRV",51.0)] {
+    for (key,score) in [("sleepScore",87.0),("sleepQuality",86.0),("sleepRecovery",89.0),("nightHRV",51.0),("sleepStress",15.0),("dayRestingHR",54.0),("sleepNeed",480.0)] {
       book.add(key,at:wake,value:score,recovered:true)
     }
     for minute in 0...455 {
@@ -389,6 +390,9 @@ extension InstrumentDemo {
       let phase=minute % 93
       let stage = (202...207).contains(minute) ? 1 : phase < 18 ? 3 : phase > 64 ? 4 : 2
       book.add("stage",at:time,value:Double(stage),recovered:true)
+      book.add("heartRate",at:time,value:round(55+2*sin(Double(minute)/27)),recovered:true)
+      book.add("respiration",at:time,value:13.6+0.6*sin(Double(minute)/19),recovered:true)
+      book.add("stress",at:time,value:round(15+4*sin(Double(minute)/22)),recovered:true)
       book.add("bodyBattery",at:time,value:round(32+Double(minute)*0.117),recovered:false)
     }
     return book

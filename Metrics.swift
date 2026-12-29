@@ -58,7 +58,7 @@ struct MetricKind: RawRepresentable, Codable, Hashable, CaseIterable, Identifiab
             .init(id: "floors", title: "上楼层数", unit: "层", symbol: "stairs", group: .live, short: "楼层", service: 9, characteristic: 0x2504, dailyKey: "floorsAscended"),
             .init(id: "intensityMinutes", title: "今日强度分钟", unit: "分", symbol: "figure.run", group: .live, short: "强度", service: 10, characteristic: 0x2505),
             .init(id: "respiration", title: "呼吸频率", unit: "次/分", symbol: "lungs.fill", group: .live, short: "呼吸", decimals: 1, service: 21, characteristic: 0x250F, dailyKey: "latestRespirationValue", freshness: 120),
-            .init(id: "spo2", title: "血氧", unit: "%", symbol: "drop.fill", group: .live, short: "血氧", service: 19, characteristic: 0x250C, dailyKey: "latestSpo2", freshness: 1800),
+            .init(id: "spo2", title: "血氧饱和", unit: "%", symbol: "drop.fill", group: .live, short: "血氧饱和", service: 19, characteristic: 0x250C, dailyKey: "latestSpo2", freshness: 1800),
             .init(id: "hrv", title: "心跳间隔（RR）", unit: "毫秒", symbol: "heart.text.square", group: .live, short: "RR", service: 12, characteristic: 0x2507, freshness: 120),
             .init(id: "activeTime", title: "活动时长", unit: "分", symbol: "timer", group: .live, short: "活动", service: 26, characteristic: 0x2510, dailyKey: "activeSeconds", scale: 1 / 60),
             .init(id: "trainingReadiness", title: "训练准备度", unit: "%", symbol: "figure.strengthtraining.traditional", group: .live, short: "准备度", service: 25, characteristic: 0x2511, freshness: 3600),

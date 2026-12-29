@@ -28,12 +28,12 @@ struct AnalysisPacket: Sendable {
   /// values or a history point as a real-time observation.
   var measured: [String:Double]? = nil
   private static let liveClaim = try! NSRegularExpression(
-    pattern: #"(?:现在|这会儿|当前|眼下|此刻)\s*(?:的)?\s*(?:你(?:的)?)?\s*(心率|实时心率|呼吸频率|血氧(?:饱和度)?|SpO[2₂]|身体电量|身体压力|压力指数|心跳间隔|HRV)\s*(?:约为|大约是|约是|大概是|为|是|在|有|约|还剩|剩下|剩|只有|[:：])?\s*([0-9]{1,4}(?:\.[0-9]+)?)\s*(毫秒|ms|bpm|brpm|次/分(?:钟)?|次每分钟|%|％)?"#,
+    pattern: #"(?:现在|这会儿|当前|眼下|此刻)\s*(?:的)?\s*(?:你(?:的)?)?\s*(心率|实时心率|呼吸频率|血氧(?:饱和度?)?|SpO[2₂]|身体电量|身体压力|压力指数|心跳间隔|HRV)\s*(?:约为|大约是|约是|大概是|为|是|在|有|约|还剩|剩下|剩|只有|[:：])?\s*([0-9]{1,4}(?:\.[0-9]+)?)\s*(毫秒|ms|bpm|brpm|次/分(?:钟)?|次每分钟|%|％)?"#,
     options: [.caseInsensitive])
   func contradictions(_ text:String) -> [String] {
     guard let measured else{return []}
     var wrong=Set<String>()
-    let names=["心率":"heartRate","实时心率":"heartRate","SPO₂":"spo2","SPO2":"spo2","呼吸频率":"respiration","血氧":"spo2","血氧饱和度":"spo2",
+    let names=["心率":"heartRate","实时心率":"heartRate","SPO₂":"spo2","SPO2":"spo2","呼吸频率":"respiration","血氧":"spo2","血氧饱和":"spo2","血氧饱和度":"spo2",
                "身体电量":"bodyBattery","身体压力":"stress","压力指数":"stress",
                "心跳间隔":"hrv","HRV":"rmssd"]
     for m in Self.liveClaim.matches(in:text,range:NSRange(text.startIndex...,in:text)) {

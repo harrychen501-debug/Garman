@@ -305,6 +305,11 @@ private struct BoardViewport: View {
     VStack(spacing: 0) {
       rail.overlay(alignment: .topLeading) {
         let reading = hit
+        if reading==nil,warning==nil,!board.sleepLines.isEmpty {
+          ReadingStrip(lines:board.sleepLines,running:active,color:ChatInk.accent)
+            .frame(width:CGFloat(board.panel.columns-28)*1.5,height:39)
+            .offset(x:21)
+        }
         if active, let line = reading.map({ warning == nil ? $0 : "旧记录 " + $0 }) ?? warning {
           YesterdayBoard.readout(line,columns:board.panel.columns).image
             .frame(width: reading == nil ? 180 : CGFloat(board.panel.columns-76)*1.5, height: 36, alignment: .leading).clipped()
@@ -368,6 +373,15 @@ private struct ReviewScope: Equatable {
   let window: ReviewWindow
   let generation: UUID
   let maintaining: Bool
+}
+
+private struct NeedRequest:Equatable {
+  let device:String?
+  let window:ReviewWindow
+  let revision:UUID
+  let active:Bool
+  let transferring:Bool
+  let slot:Int
 }
 
 private struct ReviewRequest: Equatable {
@@ -542,6 +556,8 @@ private struct ReviewSnapshot {
   @StateObject private var chat = ConversationModel()
   @ObservedObject private var profileSources=ProfileSources.shared
   @State private var chatOpen = false
+  @State private var target:(NeedRequest,Int?)?
+  @State private var needRefresh=false
   @State private var preferredChatHeight:CGFloat
   @State private var dragOrigin:CGFloat?
   private static let heightKey="conversationHeight"
@@ -615,6 +631,38 @@ private struct ReviewSnapshot {
     return ReviewRequest(
       scope: reviewScope, active: active,
       transferring: band.isTransferringFiles, morningMinute: minute, extra: extra)
+  }
+  private var needRequest:NeedRequest {
+    let use=reviewScope
+    return NeedRequest(device:use.device,window:use.window,revision:use.generation,
+                       active:model.menuPresented && !model.preview && !use.maintaining,
+                       transferring:band.isTransferringFiles,slot:Int(now.timeIntervalSince1970/900))
+  }
+  private func refreshTarget(_ key:NeedRequest) async {
+    guard key.active,!key.transferring,let device=key.device,needRefresh || target?.0 != key else{return}
+    let root=AppPaths.root,stamp=Date(),zone=key.window.zone
+    let worker=Task.detached(priority:.utility) { () -> Int? in
+      // Only today's local FIT data. No journal scan, connection, phone
+      // sync or inference request is needed to open the suggestion strip.
+      guard let id=UInt32(device),id>0,String(id)==device else{return nil}
+      let base=root.resolvingSymlinksInPath()
+      let path=base.appendingPathComponent("CIRQA").appendingPathComponent(device).appendingPathComponent("FIT")
+      guard path.standardizedFileURL.path==path.resolvingSymlinksInPath().standardizedFileURL.path else{return nil}
+      var book=ReviewArchive(now:stamp,zone:zone,only:ReviewWindow(containing:stamp,timeZone:zone))
+      do {try book.readFIT(path)} catch {return nil}
+      return DailyGuidance.tonight(book)
+    }
+    let result=await withTaskCancellationHandler(operation:{await worker.value},onCancel:{worker.cancel()})
+    if !Task.isCancelled,key==needRequest {target=(key,result);needRefresh=false}
+  }
+  private var suggestions:[String] {
+    guard !chatOpen else{return []}
+    let key=needRequest
+    var minutes:Int?
+    if model.preview {minutes=480}
+    else if let (prior,value)=target,prior.device==key.device,prior.window==key.window,
+            prior.revision==key.revision,key.active {minutes=value}
+    return DailyGuidance.lines(target:minutes,screen:screenUse,energy:live(4))
   }
   private var projection: YesterdayBoard? {
     // Gate rendering synchronously, even before the replacement task has started.
@@ -799,6 +847,12 @@ private struct ReviewSnapshot {
     guard let sample=model.energyReading(at:now),sample.showTime else{return nil}
     return sample.stamp.formatted(.dateTime.hour(.twoDigits(amPM:.omitted)).minute(.twoDigits).locale(Locale(identifier:"en_GB")))
   }
+  private var currentWeather:ProfileWeather? {
+    guard model.preview || (chat.scope != nil && chat.scope==band.reviewArchiveID) else{return nil}
+    let t=model.preview ? InstrumentDemo.time:now
+    let zone=model.preview ? InstrumentDemo.zone:.current
+    return chat.facts.visibleWeather(ProfileFacts.key(t,zone:zone),now:t,zone:zone)
+  }
   private func todayFace() -> some View {
     let t = Date()
     var grid = Instrument(Int(dashboardHeight/1.5)+37,columns:Instrument.homeWidth)
@@ -811,14 +865,14 @@ private struct ReviewSnapshot {
       values: values, plots: (0..<6).map { $0 == 2 ? [:] : samples($0, t) }, connected: linked,
       demo: model.preview,
       tab: tab, variability: variability, extra: extra, battery: battery, batteryTime: bodyBatteryTime(t), date: date,
-      mode: model.preview ? mode.label : nil, update: hasUpdate,screen:screenUse,compactBody:compactBody)
+      mode: model.preview ? mode.label : nil, update: hasUpdate,screen:screenUse,compactBody:compactBody,weather:currentWeather)
     let spoken = (Instrument.visible + extra).filter { !values[$0].isEmpty }.map {
       ($0==0 ? Instrument.liveLabel($0):Instrument.labels[$0]) + values[$0] + Instrument.units[$0]
     }
     let details =
       (linked ? variability.spoken + "，" : "手环已断开，") + spoken.joined(separator: "，")
     let mac=screenUse.map{"，今天屏幕使用约 "+ProfileDay.duration($0.total)+"，连续工作 "+ProfileDay.duration($0.continuous)} ?? ""
-    return section(grid).accessibilityLabel(details+mac)
+    return section(grid).accessibilityLabel(details+mac+(currentWeather.map{"，"+$0.compact} ?? ""))
   }
   @ViewBuilder
   private func reviewFace() -> some View {
@@ -1099,7 +1153,7 @@ private struct ReviewSnapshot {
   private func panes(_ natural:CGSize)->some View {
     VStack(spacing:0) {
       dashboard
-      ConversationDivider(open:chatOpen,unread:unseen,toggle:{chatOpen.toggle()},resize:resizeChat)
+      ConversationDivider(open:chatOpen,unread:unseen,suggestions:suggestions,active:model.menuPresented,toggle:{chatOpen.toggle()},resize:resizeChat)
       if chatOpen {
         ConversationPane(chat:chat,model:model,mode:mode,online:linked,
             short:layout.chat<246,expanded:$chatOpen,pinned:$pinned,onPin:onPin)
@@ -1108,7 +1162,7 @@ private struct ReviewSnapshot {
     }
     .onChange(of:chatOpen) {_,visible in
       dragOrigin=nil
-      if visible {unseen=false;chat.suggest(model,mode:mode,online:linked)}
+      if visible {unseen=false;chat.suggest(model,mode:mode,online:linked,ask:true)}
     }
     .onChange(of:chat.items.last?.id) {old,new in
       if !chatOpen,old != nil,new != nil,chat.items.last?.kind == .observation {unseen=true}
@@ -1139,6 +1193,7 @@ private struct ReviewSnapshot {
       if !shown { step = StepFeedback();dragOrigin=nil } else {
         observeSteps()
         chat.activate(model,mode:mode,online:linked)
+        if chatOpen {chat.suggest(model,mode:mode,online:linked,ask:true)}
       }
     }
   }
@@ -1160,9 +1215,14 @@ private struct ReviewSnapshot {
       if model.menuPresented && !model.preview { now = t }
     }
     .onReceive(Timer.publish(every: 90, on: .main, in: .common).autoconnect()) { _ in
-      if model.menuPresented && chatOpen {chat.suggest(model,mode:mode,online:linked)}
+      if model.menuPresented && chatOpen {chat.suggest(model,mode:mode,online:linked,ask:true)}
     }
     .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in chat.cancel() }
     .task(id: pending) { await load(pending) }
+    .task(id:needRequest) {
+      let key=needRequest
+      if key.transferring {needRefresh=true}
+      else {await refreshTarget(key)}
+    }
   }
 }

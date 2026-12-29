@@ -81,28 +81,23 @@ struct QuickQuestions {
       return true
     }catch {message="更改未保存，请重试。";return false}
   }
-  func answer(_ q:DailyInquiry,_ choice:DailyInquiry.Choice?) {
-    guard let key=scope,q==inquiry,memory else{return}
-    let stamp=profileNow
-    if !q.id.hasPrefix(ProfileFacts.key(stamp,zone:profileZone)+"/") {
-      inquiry=nil;lastPromptCheck = .distantPast;return
-    }
-    _=editFacts(key){$0.answer(q,choice:choice,following:Set(following))}
-  }
   private func askIfNeeded(_ signals:ProfileSignals) {
-    guard memory,!busy,!note,!browsing else{if inquiry != nil{inquiry=nil};return}
-    guard draft.isEmpty,localReply.isEmpty else{return}
-    guard !preview || items.isEmpty else{if inquiry != nil {inquiry=nil};return}
-    let stamp=profileNow
-    let since=stamp.timeIntervalSince(lastPromptCheck)
-    if let question=inquiry,question.id.hasPrefix(ProfileFacts.key(stamp,zone:profileZone)+"/"),(0..<600).contains(since) {return}
-    guard since<0 || since>=600 || inquiry != nil else{return}
+    guard memory,!busy,!note,!browsing,draft.isEmpty,localReply.isEmpty,
+          message.isEmpty,let store,!preview || items.isEmpty else{return}
+    let stamp=profileNow,zone=profileZone
+    guard !(0..<600).contains(stamp.timeIntervalSince(lastPromptCheck)) else{return}
     lastPromptCheck=stamp
     reloadFacts()
     guard facts.prompts else{inquiry=nil;return}
-    let matches=(try? store?.personalRecords(now:stamp,zone:profileZone).observations) ?? []
-    let next=facts.inquiry(at:stamp,zone:profileZone,context:signals,recorded:matches,following:following)
-    if inquiry != next {inquiry=next}
+    do {
+      inquiry=try store.pendingInquiry(at:stamp,zone:zone)
+      guard inquiry==nil,try store.lastFollowUp(at:stamp,zone:zone)==nil else{return}
+      let matches=try store.personalRecords(now:stamp,zone:zone).observations
+      guard let next=facts.inquiry(at:stamp,zone:zone,context:signals,recorded:matches,following:following),
+            try store.presentInquiry(next,at:stamp,after:items.last?.id) else{return}
+      inquiry=next
+      reloadFacts();refresh();position=UUID()
+    } catch {lastPromptCheck = .distantPast}
   }
   @Published private(set) var items:[ConversationTurn]=[]
   @Published private(set) var more=false
@@ -228,7 +223,7 @@ struct QuickQuestions {
     refreshObservations()
     suggest(model,mode:mode,online:online)
   }
-  func suggest(_ model:AppModel,mode:InstrumentDemo,online:Bool) {
+  func suggest(_ model:AppModel,mode:InstrumentDemo,online:Bool,ask:Bool=false) {
     guard !busy,!note,!browsing,draft.isEmpty,scope==Self.identity(model) else {return}
     let t=Date(), since=model.bluetooth.connectedSince ?? t
     func samples(_ key:String)->[MetricSample] {
@@ -257,7 +252,7 @@ struct QuickQuestions {
     if list != prompts {prompts=list}
     let signals=ProfileSignals(energyLow:(samples("bodyBattery").last?.value ?? 100)<35,
         moved:changed(steps,by:20) && changed(heart,by:12),stressUp:changed(samples("stress"),by:15))
-    askIfNeeded(signals)
+    if ask {askIfNeeded(signals)}
   }
   func refreshObservations() {
     guard let store,!preview,!busy,!note,!browsing,draft.isEmpty,
@@ -421,6 +416,7 @@ struct QuickQuestions {
       done("今天屏幕使用约 "+ProfileDay.duration(d.active)+"，连续工作 "+ProfileDay.duration(d.currentUse(at:stamp))+"。")
       return true
     }
+    inquiry=memory && !browsing ? try store.pendingInquiry(at:stamp,zone:zone):nil
     if memory,!browsing,inquiry==nil,s.count<=10,
        let question=try store.lastFollowUp(at:stamp,zone:zone),
        let statement=ChatLanguage.confirmed(s,after:question) {
@@ -429,7 +425,7 @@ struct QuickQuestions {
     }
     if let q=inquiry, memory,q.id.hasPrefix(ProfileFacts.key(stamp,zone:zone)+"/") {
       if ["跳过","先跳过","下次再问","这次不记","先不说"].contains(s) {
-        answer(q,nil);done("");return true
+        try store.dismissInquiry();done("");return true
       }
       if let choice=ChatLanguage.inquiry(s,for:q) {
         let names=HealthProfile.labels(for:choice.tag)
@@ -438,8 +434,14 @@ struct QuickQuestions {
         let words=day+token
         if let mark=PersonalEvent.mentions(words,at:stamp,entered:stamp,explicit:true,zone:zone).first,
            mark.key==choice.tag,mark.yes==choice.yes,ProfileFacts.key(mark.day,zone:zone)==q.date {
-          try store.append(words,kind:.note,created:stamp);answer(q,nil);browse()
-        } else {answer(q,choice)}
+          try store.append(words,kind:.note,created:stamp);profileRevision=UUID();browse()
+        } else {
+          facts=try store.updateFacts { value in
+            value.answer(q,choice:choice,following:Set(following))
+            try store.dismissInquiry()
+          }
+          profileRevision=UUID()
+        }
         done("已记下"+day+"的情况。");return true
       }
     }

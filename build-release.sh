@@ -2,8 +2,8 @@
 # Build the editable flat tree using the same licensed resources as the release.
 set -euo pipefail
 cd "$(dirname "$0")"
-archive=Garmean-2.2.1-source.zip
-[[ "$(shasum -a 256 "$archive" | awk '{print $1}')" == "fbf83b028b1fd25f004d0bd4e045058b6e6f13b7326a2cd571963c18165446ac" ]] || { echo "Check the Garmean source ZIP" >&2; exit 1; }
+archive=Garmean-2.2.2-source.zip
+[[ "$(shasum -a 256 "$archive" | awk '{print $1}')" == "707f4450c7b1875ea6e413fc9436247ad32dc4a967a7346187ee93d88adbae40" ]] || { echo "Check the Garmean source ZIP" >&2; exit 1; }
 [[ ! -e dist && ! -L dist ]] || { echo "Use a fresh checkout or move dist first" >&2; exit 1; }
 stage="$(mktemp -d "$PWD/.garmean.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT

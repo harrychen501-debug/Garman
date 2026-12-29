@@ -450,7 +450,7 @@ private struct BandFITSummary {
         if type == 32 {
             let lines = [
                 pulseRange.label("心率", unit: " bpm"),
-                oxygenRange.label("血氧", unit: "%"),
+                oxygenRange.label("血氧饱和", unit: "%"),
                 breathRange.label("呼吸频率", unit: " brpm", scale: 100),
                 stressRange.label("压力", unit: "%")
             ].compactMap { $0 }

@@ -63,15 +63,37 @@ struct ProfilePlace:Codable,Sendable,Equatable,Identifiable {
   var latitude:Double
   var longitude:Double
   var id:String {"\(latitude),\(longitude)"}
+  static func area(named name:String,latitude:Double,longitude:Double)->ProfilePlace? {
+    guard latitude.isFinite,longitude.isFinite,(-90...90).contains(latitude),(-180...180).contains(longitude) else{return nil}
+    let place=ProfilePlace(name:String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(64)),
+                           latitude:(latitude*10).rounded()/10,longitude:(longitude*10).rounded()/10)
+    return place.valid ? place:nil
+  }
   var valid:Bool {(-90...90).contains(latitude) && (-180...180).contains(longitude) && !name.isEmpty}
 }
 struct ProfileWeather:Codable,Sendable,Equatable {
   var stamp:Date
   var celsius:Double
   var humidity:Int
+  var code:Int?
+  var sky:String {
+    switch code ?? -1 {
+    case 0:return "晴"
+    case 1,2:return "多云"
+    case 3:return "阴"
+    case 45,48:return "雾"
+    case 51...57,61...67,80...82:return "雨"
+    case 71...77,85,86:return "雪"
+    case 95,96,99:return "雷雨"
+    default:return ""
+    }
+  }
+  var temperature:String {String(Int(celsius.rounded()))+"°C"}
+  var compact:String {([sky,temperature,"湿度"+String(humidity)+"%"]).filter{!$0.isEmpty}.joined(separator:"  ")}
   var text:String {DayReview.number(celsius,decimals:1)+" °C  湿度 "+String(humidity)+"%"}
 }
 struct ProfileDay:Codable,Sendable,Equatable {
+  static let idleLimit=5
   var active=0
   var late=0
   var last:Int?
@@ -107,8 +129,9 @@ struct ProfileDay:Codable,Sendable,Equatable {
     let key=Int(now.timeIntervalSince1970/60)
     if !unlocked {endUse()}
     guard key>(slot ?? Int.min) else{return}
-    if slot==nil,let previousDay,previousDay.slot==key-1,(previousDay.waitingMinutes ?? 0)==0,unlocked {
+    if slot==nil,let previousDay,previousDay.slot==key-1,unlocked {
       continuous=previousDay.currentUse(at:now)
+      if (continuous ?? 0)>0 {waitingMinutes=previousDay.waitingMinutes}
     } else if slot != key-1 || currentUse(at:now)==0 {endUse()}
     slot=key;sampled+=1;measuredAt=now
     // On a new day keep the tail of the previous hour for the right-hand
@@ -122,11 +145,11 @@ struct ProfileDay:Codable,Sendable,Equatable {
     guard usingMac else{
       if (continuous ?? 0)>0 {
         waitingMinutes=(waitingMinutes ?? 0)+1
-        if (waitingMinutes ?? 0)>=3 {endUse()}
+        if (waitingMinutes ?? 0)>=Self.idleLimit {endUse()}
       }
       return
     }
-    let gap=min(2,max(0,waitingMinutes ?? 0))
+    let gap=min(Self.idleLimit-1,max(0,waitingMinutes ?? 0))
     let added=1+gap
     continuous=(continuous ?? 0)+added
     waitingMinutes=nil
@@ -134,9 +157,11 @@ struct ProfileDay:Codable,Sendable,Equatable {
     for minute in (key-gap)...key {
       recentUse?.append(minute)
       let tick=Date(timeIntervalSince1970:Double(minute)*60)
-      if c.component(.hour,from:tick)>=22 {late+=1}
+      if minute>=midnight {
+        active+=1
+        if c.component(.hour,from:tick)>=22 {late+=1}
+      }
     }
-    active+=added
     last=c.component(.hour,from:now)*60+c.component(.minute,from:now)
   }
   static func duration(_ minutes:Int)->String {
@@ -222,8 +247,8 @@ struct ScreenTimeline:Sendable {
   }
 }
 
-struct DailyInquiry:Sendable,Equatable {
-  struct Choice:Sendable,Equatable {
+struct DailyInquiry:Codable,Sendable,Equatable {
+  struct Choice:Codable,Sendable,Equatable {
     let title:String
     let tag:String
     let yes:Bool
@@ -268,6 +293,7 @@ struct ProfileFacts:Codable,Sendable,Equatable {
   }
   var calendar=false
   var city:ProfilePlace?
+  var followWeather:Bool?
   var share=false
   var days=[String:ProfileDay]()
   static let topics=["喝咖啡","饮酒","吃夜宵","运动","午睡","加班","跑步","出差","晚睡","压力大","户外活动","睡醒有精神","长时间坐着","临时有事","放松娱乐"]
@@ -576,6 +602,8 @@ extension ProfileFacts {
       return age<32 || (43...52).contains(age) || (68...110).contains(age) || (139...177).contains(age)
     }
     p.days[Self.key(date,zone:zone)]=ProfileDay(active:used.count,last:c.component(.hour,from:date)*60+c.component(.minute,from:date),sampled:checks.count,slot:key,screenOn:139,recentUse:used,recentChecks:checks,continuous:32,measuredAt:date)
+    p.city=ProfilePlace(name:"演示城市",latitude:0,longitude:0)
+    p.days[Self.key(date,zone:zone)]?.weather=ProfileWeather(stamp:date,celsius:23,humidity:62,code:2)
     p.days[yesterday]=ProfileDay(active:251,late:54,last:1398,sampled:620)
     return p
   }
