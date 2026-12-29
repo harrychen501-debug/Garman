@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 archive=Garmean-2.2.2-source.zip
-[[ "$(shasum -a 256 "$archive" | awk '{print $1}')" == "707f4450c7b1875ea6e413fc9436247ad32dc4a967a7346187ee93d88adbae40" ]] || { echo "Check the Garmean source ZIP" >&2; exit 1; }
+[[ "$(shasum -a 256 "$archive" | awk '{print $1}')" == "2a45c09094e1b3a0191e540570d832606a6017b7d2cc813a944919ff7ccad253" ]] || { echo "Check the Garmean source ZIP" >&2; exit 1; }
 [[ ! -e dist && ! -L dist ]] || { echo "Use a fresh checkout or move dist first" >&2; exit 1; }
 stage="$(mktemp -d "$PWD/.garmean.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
