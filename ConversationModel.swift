@@ -22,7 +22,7 @@ struct QuickQuestions {
     if topics.contains("HRV") || topics.contains("间隔") {proposals.append("HRV 和心跳有啥关系？")}
     if topics.contains("睡") {proposals.append("睡醒后恢复得怎样？")}
     if (5...11).contains(hour) && !topics.contains("睡") {proposals.append("昨晚睡得好吗？")}
-    if hasHRV && online {proposals.append("我的 HRV 怎么样？")}
+    if hasHRV && online {proposals.append("我的HRV怎么样？")}
     if energy != nil,online {proposals.append("电量和往常比呢？")}
     if hour>=17 {proposals.append("今天哪会儿压力高？")}
     proposals += ["今天跟昨天比呢？","昨晚睡得好吗？","这周恢复得怎样？"]

@@ -25,24 +25,25 @@ enum RecoveryContext {
     // A minute with no stage is unknown. Do not count gaps as sleep.
     // Use elapsed intervals (not an inclusive sample count) to match the
     // endpoints shown in the header, including the night a clock changes.
-    var stageMinutes:(asleep:Int,awake:Int,deep:Int)? {
+    var stageMinutes:(asleep:Int,awake:Int,deep:Int,rem:Int)? {
       let ordered=stages.sorted{$0.date<$1.date}
       guard let first=ordered.firstIndex(where:{$0.value>=2}),
             let last=ordered.lastIndex(where:{$0.value>=2}),first<last else{return nil}
-      var sleep=0.0,awake=0.0,deep=0.0
+      var sleep=0.0,awake=0.0,deep=0.0,rem=0.0
       for i in first..<last {
         let dt=ordered[i+1].date.timeIntervalSince(ordered[i].date)
         guard dt>0,dt<=90 else{return nil}
         switch ordered[i].value {
         case 1:awake+=dt
-        case 2,4:sleep+=dt
+        case 2:sleep+=dt
+        case 4:sleep+=dt;rem+=dt
         case 3:sleep+=dt;deep+=dt
         default:return nil
         }
       }
       let total=Int(((sleep+awake)/60).rounded()),asleep=Int((sleep/60).rounded())
       guard asleep>=30 else{return nil}
-      return (asleep,total-asleep,Int((deep/60).rounded()))
+      return (asleep,total-asleep,Int((deep/60).rounded()),Int((rem/60).rounded()))
     }
 
     var pulse = [Double]()
@@ -198,6 +199,9 @@ enum RecoveryContext {
     // A dated score already appears once in the daily sleep fields below.
     if let interval = lastNight.recordedPeriod(in:today.window) {
       output.append("同一觉的睡眠分期记录时间 " + interval + "。只写记录时段，中间可能有清醒。")
+      if let duration=lastNight.stageMinutes {
+        output.append("连续分期累计，实际睡眠"+String(duration.asleep)+"分钟，深睡"+String(duration.deep)+"分钟，快速眼动"+String(duration.rem)+"分钟，中途清醒"+String(duration.awake)+"分钟。")
+      }
     } else if let observed=book.observedSleep {
       output.append(observed.summary(book.zone))
     } else if latest.span != nil && lastNight.staged == 0 {

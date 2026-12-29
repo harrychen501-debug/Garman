@@ -231,7 +231,7 @@ import SwiftUI
     VStack(alignment:.leading,spacing:10) {
       heading("每月记录","每项至少 4 天，取中位数")
       ForEach(h.months.filter{$0.counts.contains(where:{$0>=4})},id:\.label) {m in
-        let info=zip(["睡眠总分","夜间 HRV","静息心率"],[m.sleep,m.hrv,m.pulse]).compactMap{label,value in
+        let info=zip(["睡眠总分","夜间HRV","静息心率"],[m.sleep,m.hrv,m.pulse]).compactMap{label,value in
           value=="—" ? nil:label+" "+value
         }
         HStack(alignment:.firstTextBaseline) {

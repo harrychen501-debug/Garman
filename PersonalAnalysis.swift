@@ -28,12 +28,12 @@ struct AnalysisPacket: Sendable {
   /// values or a history point as a real-time observation.
   var measured: [String:Double]? = nil
   private static let liveClaim = try! NSRegularExpression(
-    pattern: #"(?:现在|这会儿|当前|眼下|此刻)\s*(?:的)?\s*(?:你(?:的)?)?\s*(心率|呼吸频率|血氧(?:饱和度)?|身体电量|身体压力|压力指数|心跳间隔|HRV)\s*(?:约为|大约是|约是|大概是|为|是|在|有|约|还剩|剩下|剩|只有|[:：])?\s*([0-9]{1,4}(?:\.[0-9]+)?)\s*(毫秒|ms|bpm|brpm|次/分(?:钟)?|次每分钟|%|％)?"#,
+    pattern: #"(?:现在|这会儿|当前|眼下|此刻)\s*(?:的)?\s*(?:你(?:的)?)?\s*(心率|实时心率|呼吸频率|血氧(?:饱和度)?|SpO[2₂]|身体电量|身体压力|压力指数|心跳间隔|HRV)\s*(?:约为|大约是|约是|大概是|为|是|在|有|约|还剩|剩下|剩|只有|[:：])?\s*([0-9]{1,4}(?:\.[0-9]+)?)\s*(毫秒|ms|bpm|brpm|次/分(?:钟)?|次每分钟|%|％)?"#,
     options: [.caseInsensitive])
   func contradictions(_ text:String) -> [String] {
     guard let measured else{return []}
     var wrong=Set<String>()
-    let names=["心率":"heartRate","呼吸频率":"respiration","血氧":"spo2","血氧饱和度":"spo2",
+    let names=["心率":"heartRate","实时心率":"heartRate","SPO₂":"spo2","SPO2":"spo2","呼吸频率":"respiration","血氧":"spo2","血氧饱和度":"spo2",
                "身体电量":"bodyBattery","身体压力":"stress","压力指数":"stress",
                "心跳间隔":"hrv","HRV":"rmssd"]
     for m in Self.liveClaim.matches(in:text,range:NSRange(text.startIndex...,in:text)) {
@@ -74,7 +74,7 @@ struct AnalysisPacket: Sendable {
   }
 
   func displayText(_ answer: String) -> String {
-    if let facts = DailyObservations.filter(answer) { return facts }
+    if !Self.exposesSleepScores(answer),let facts = DailyObservations.filter(answer) { return facts }
     if question != nil { return "已有记录不足以回答这个问题。" }
     return observation ?? "本次没有提取到可核实的变化。"
   }
@@ -153,10 +153,14 @@ struct AnalysisPacket: Sendable {
     let a=text.replacingOccurrences(of:"**",with:"").lowercased()
     return ["本次本机摘要","独立复核","待核草稿","问题（json 字符串）","本人授权参考的对话摘录","<analysis>","<think>","<|assistant|>","## 本次询问","## 一键分析专用","曾经的回复，仅供追问指代"].contains(where:a.contains)
   }
+  private static func exposesSleepScores(_ text:String)->Bool {
+    let compact=text.filter{!$0.isWhitespace}.replacingOccurrences(of:"快速眼动分期",with:"快速眼动阶段")
+    return SleepAssessment.detailFields.contains{compact.contains($0.name)}
+  }
   func passesScreen(_ text:String) -> Bool {
     let a=text.trimmingCharacters(in:.whitespacesAndNewlines)
     guard !a.isEmpty, a.utf8.count<=16384,
-          !Self.isInternal(a),contradictions(a).isEmpty, !["作为一个AI","作为 AI","如有不适请及时就医"].contains(where:a.contains)
+          !Self.isInternal(a),!Self.exposesSleepScores(a),contradictions(a).isEmpty, !["作为一个AI","作为 AI","如有不适请及时就医"].contains(where:a.contains)
     else {return false}
     let lines=a.split(whereSeparator:\.isNewline).filter{$0.count>=12}
     if Set(lines).count != lines.count {return false}
@@ -789,7 +793,9 @@ struct PersonalAnalysis {
       guard v != nil || !baseline.all.isEmpty else { continue }
       if let v {
         eligible = true
-        if observation == nil { observation = report(v, item.name, item.unit) }
+        if observation == nil,!SleepAssessment.detailFields.contains(where:{$0.key==item.key}) {
+          observation = report(v, item.name, item.unit)
+        }
       }
       let d = item.key == "skinDelta" || item.key == "sleepStress" ? 2 : 1
       if let v, let distance = baseline.relativeDistance(v.value), abs(distance) >= 1 {

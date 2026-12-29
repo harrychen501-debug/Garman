@@ -26,8 +26,8 @@ extension Instrument {
     let ink = charging ? 7 : n <= 15 ? 11 : 15
     for col in 0..<count { for row in 2...6 { dot(x + 2 + col, y + row, ink) } }
   }
-  mutating func header(connected: Bool, demo: Bool, battery: Int?, charging: Bool = false, pending: String? = nil, showChatEntry:Bool = false) {
-    let dx=max(0,columns-Self.width-(showChatEntry ? 72:0))
+  mutating func header(connected: Bool, demo: Bool, battery: Int?, charging: Bool = false, pending: String? = nil) {
+    let dx=max(0,columns-Self.width)
     let mark = [0, 3, 6, 10, 14, 8, 4, 7, 11, 6, 3]
     for (i, h) in mark.enumerated() { for j in 0...h { dot(14 + i * 2, 17 - h / 2 + j, 7) } }
     label("Garman", 41, 7, 9, 10, 2)
@@ -49,51 +49,19 @@ extension Instrument {
       }
     }
     for y in 11...23 { dot(dx+310, y, 1) }
-    powerGlyph(dx+329,18)
+    // Arrow into the menu bar. This target only dismisses the popover.
+    for x in -7...7 {dot(dx+329+x,10,10)}
+    for i in -5...5 {dot(dx+329+i,14+abs(i),10)}
+    for y in 15...24 {dot(dx+329,y,10)}
     rule(35)
-  }
-  // Mirror one octant about both axes. Sides and base have the same
-  // curvature, with a centred opening around the one-cell stem.
-  mutating func powerGlyph(_ cx:Int,_ cy:Int) {
-    for (a,b) in [(0,7),(1,7),(2,7),(3,6),(4,6),(5,5)] {
-      for (x,y) in [(a,b),(b,a)] {
-        for sign in [-1,1] {
-          dot(cx+sign*x,cy+y,10)
-          if x>=3 {dot(cx+sign*x,cy-y,10)}
-        }
-      }
-    }
-    for y in -8...0 {dot(cx,cy+y,10)}
-  }
-  mutating func conversationEntry(unread:Bool=false) {
-    let x=columns-44
-    for y in 11...23 {dot(x-28,y,1)}
-    if unread {
-      for y in 16...18 { for i in -1...1 { dot(x-20+i,y,11) } }
-    }
-    center("对话",x,12,7)
-    for i in 0...4 {
-      dot(x+19+i,13+i,7)
-      dot(x+19+i,21-i,7)
-    }
   }
   mutating func dateRail(
     _ day: ReviewWindow, yesterday: Bool, mode: String? = nil, update: Bool = false, centerTitle: String? = nil
   ) {
     let y = 44
     if yesterday {
-      label(mode ?? "历史看板", 15, y, mode == nil ? 10 : 11, mode == nil ? 10 : 8)
-      label("实时", columns-48, y, 7)
-      for i in 0...4 {
-        dot(columns-21 + i, y + 1 + i, 7)
-        dot(columns-21 + i, y + 9 - i, 7)
-      }
+      if let mode {label(mode,15,y,11,10)}
     } else {
-      for i in 0...4 {
-        dot(20 - i, y + 1 + i, 7)
-        dot(20 - i, y + 9 - i, 7)
-      }
-      label("昨日", 28, y, 7)
       let width = update ? Self.width("可用更新") : mode.map{Self.width($0)} ?? 0
       if update {
         label("可用更新", columns-15-width, y, 11)

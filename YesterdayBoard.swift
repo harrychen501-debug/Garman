@@ -12,7 +12,7 @@ struct YesterdayBoard: Sendable {
   static let activityStart = liveStart + 6 * detailPitch + sectionHeight
   static let workoutStart = activityStart + 3 * detailPitch
   static let detailPlot = 101, detailWidth = 56
-  static let sections = [8, 9, 10, 10, 5]
+  static let sections = [9, 10, 10, 5]
   static let baseHeight = workoutStart + detailPitch + 4 + footerHeight +
     sections.reduce(0) { $0 + sectionHeight + (($1 + 1) / 2) * detailPitch } +
     sectionHeight + 2 * detailPitch
@@ -21,6 +21,14 @@ struct YesterdayBoard: Sendable {
   }
   // Heights and possible viewport edges are expressed in unscaled lamp rows.
   let rowEdges: [Int]
+  func visibleHeight(available:CGFloat)->CGFloat {
+    let upper=available-6
+    if let row=rowEdges.last(where:{CGFloat($0)*1.5<=upper}) {
+      let edge=CGFloat(row)*1.5
+      if available-edge<=36 {return edge}
+    }
+    return available-12
+  }
   static func edges(extra: Int) -> [Int] {
     var edges = [114, 150, 176, liveStart - sectionHeight]
     var y = liveStart
@@ -30,7 +38,7 @@ struct YesterdayBoard: Sendable {
     }
     y += 2
     for (i, count) in sections.enumerated() {
-      for _ in 0..<((count + (i == 3 ? extra : 0) + 1) / 2) {
+      for _ in 0..<((count + (i == 2 ? extra : 0) + 1) / 2) {
         y += detailPitch
         edges.append(y)
       }
@@ -81,13 +89,37 @@ struct YesterdayBoard: Sendable {
   }
   static func readout(_ text: String,columns:Int=352) -> Instrument {
     var bar = Instrument(24,columns:columns)
-    bar.label(text, 15, 6, 9, Instrument.width(text) > 260 ? 8 : 10)
+    let limit=columns-94
+    if Instrument.width(text,TypeSize.text)<=limit {
+      bar.label(text,15,6,9,TypeSize.text)
+    } else {
+      // Long descriptions can wrap in the existing rail without shrinking the text.
+      let words=text.split(separator:" ").map(String.init)
+      var lines=[String]()
+      var line=""
+      for word in words {
+        let joined=line.isEmpty ? word:line+" "+word
+        if !line.isEmpty && Instrument.width(joined,TypeSize.text)>limit {
+          lines.append(line);line=word
+        } else {line=joined}
+      }
+      lines.append(line)
+      for (index,l) in lines.prefix(2).enumerated(){
+        bar.label(l,15,lines.count==1 ? 6:index*11,9,TypeSize.text)
+      }
+    }
     return bar
   }
 
   private static func duration(_ minutes:Int)->String {
     String(format:"%d:%02d",minutes/60,minutes%60)
   }
+  // Fusion's 10-dot Chinese and 12-dot figures both light nine rows.
+  // Keep these fixed throughout the board; column widths absorb long labels.
+  private enum TypeSize {
+    static let text=10, number=12, unit=10
+  }
+
   private struct SleepHighlight {
     let name:String, icon:[Int], ink:Int, value:String, unit:String, caption:String, hint:String
     init(_ name:String,_ icon:[Int],_ ink:Int,_ value:String,_ unit:String,_ caption:String,_ help:String?=nil) {
@@ -95,23 +127,23 @@ struct YesterdayBoard: Sendable {
       self.caption=caption;self.hint=help ?? Instrument.metricExplanation(name)
     }
     func draw(on grid:inout Instrument,center x:Int) {
-      let title=x-(13+Instrument.inkWidth(name,10))/2
+      let title=x-(13+Instrument.inkWidth(name,TypeSize.text))/2
       grid.icon(icon,title,75,ink)
-      grid.leading(name,title+13,74,9)
+      grid.leading(name,title+13,74,9,TypeSize.text)
       let up=value.hasPrefix("↑")
       let directed=up || value.hasPrefix("↓")
       let text=directed ? String(value.dropFirst()):value
-      let number=Instrument.inkWidth(text,12)*2
-      let suffix=unit.isEmpty ? 0:Instrument.inkWidth(unit,8)+3
+      let number=Instrument.inkWidth(text,TypeSize.number)*2
+      let suffix=unit.isEmpty ? 0:Instrument.inkWidth(unit,TypeSize.unit)+3
       let arrow=directed ? 13:0
       let left=x-(number+suffix+arrow)/2
       if directed {
         let shape=[16,56,124,254,511,16,16,16,16,16,16,16,16]
         grid.icon(up ? shape:Array(shape.reversed()),left,93,ink)
       }
-      grid.leading(text,left+arrow,87,ink,12,2)
-      if !unit.isEmpty {grid.leading(unit,left+arrow+number+3,102,10,8)}
-      grid.center(caption,x,116,value=="--" ? 10:15,8)
+      grid.leading(text,left+arrow,87,ink,TypeSize.number,2)
+      if !unit.isEmpty {grid.leading(unit,left+arrow+number+3,100,10,TypeSize.unit)}
+      grid.center(caption,x,116,value=="--" ? 10:15,TypeSize.text)
     }
   }
 
@@ -140,9 +172,13 @@ struct YesterdayBoard: Sendable {
     clock.timeZone = day.window.zone
     clock.dateFormat = day.window.minutes == 1440 ? "HH:mm" : "HH:mm Z"
     let recovery = days.map { $0.last["sleepRecovery"]?.value }
-    let sleepLevels = days.enumerated().map { i, d in
-      RecoveryContext.night(endingOn: d, previous: i == 0 ? archive.day(57) : days[i - 1]).chargeEndpoints
+    // Match the overnight battery and REM readings by wake date. The
+    // device's REM assessment has no role in estimating elapsed time.
+    let nights=days.enumerated().map { i,d in
+      let night=RecoveryContext.night(endingOn:d,previous:i==0 ? archive.day(57):days[i-1])
+      return (levels:night.chargeEndpoints,rem:night.stageMinutes.map{Double($0.rem)})
     }
+    let sleepLevels=nights.map{$0.levels}
     let charge = sleepLevels.map { $0.map { $0.end - $0.start } }
     let quality = days.map { $0.last["sleepQuality"]?.value }
     let enabled = Instrument.optionalMetrics.filter { i in
@@ -152,8 +188,9 @@ struct YesterdayBoard: Sendable {
     let height = Self.height(extra: enabled)+added
     rowEdges = Self.edges(extra: enabled.count).map{$0+added}
     var regions = [Hint]()
-    func help(_ name: String, _ x: Int, _ y: Int, _ w: Int, _ h: Int) {
-      regions.append(Hint(x: x, y: y, w: w, h: h, name: name, text: Instrument.metricExplanation(name)))
+    func help(_ name: String, _ x: Int, _ y: Int, _ w: Int, _ h: Int, note: String? = nil) {
+      let explanation = name=="呼吸频率" ? "全天有记录的时间里，平均每分钟呼吸几次。" : Instrument.metricExplanation(name)
+      regions.append(Hint(x: x, y: y, w: w, h: h, name: name, text: note ?? explanation))
     }
     var grid = Instrument(height,columns:columns)
     var zones = [Spot]()
@@ -170,14 +207,14 @@ struct YesterdayBoard: Sendable {
     let title = "昨日 " + labels[55] + "    " + span
     access.append(title)
     access.append(sleepTitle)
-    func right(_ s: String, _ edge: Int, _ y: Int, _ ink: Int, _ size: Int = 8) {
+    func right(_ s: String, _ edge: Int, _ y: Int, _ ink: Int, _ size: Int = TypeSize.text) {
       grid.label(s, edge - Instrument.width(s, size), y, ink, size)
     }
     func formatted(_ name: String, _ value: Double?, _ digits: Int) -> String {
       guard let value else { return "--" }
       switch name {
-      case "睡眠需求": return String(format: "%d:%02d", Int(value) / 60, Int(value) % 60)
-      case "HRV 状态": return DayReview.hrvStatus(value) ?? "--"
+      case "睡眠需求", "快速眼动": return String(format: "%d:%02d", Int(value) / 60, Int(value) % 60)
+      case "HRV状态": return DayReview.hrvStatus(value) ?? "--"
       case "睡眠中断": return DayReview.disruption(value) ?? "--"
       case "电量消耗", "睡眠电量":
         // Daytime is stored as morning minus evening. Night is end minus start.
@@ -190,7 +227,7 @@ struct YesterdayBoard: Sendable {
     }
     func withUnit(_ value: String, _ unit: String) -> String {
       guard value != "--", !unit.isEmpty else { return value }
-      return value + (unit == "%" ? "" : " ") + unit
+      return value + (["%","步","次"].contains(unit) ? "" : " ") + unit
     }
     func batteryLevel(_ value: Double) -> String {
       DayReview.number(value, decimals: value.rounded() == value ? 0 : 1) + "%"
@@ -203,7 +240,7 @@ struct YesterdayBoard: Sendable {
       guard let lo = valid.min(), let hi = valid.max() else { return }
       let spread = max(hi - lo, decimals == 2 ? 0.2 : decimals == 1 ? 0.5 : 1)
       let mid = (lo + hi) / 2
-      let last = values.lastIndex(where: { $0 != nil && (name != "高强度活动" || ($0 ?? 0) > 0) })
+      let last = values.lastIndex(where: { $0 != nil && (name != "剧烈运动" || ($0 ?? 0) > 0) })
       let detail: String
       switch name {
       case "睡眠电量": detail = "睡眠电量变化"
@@ -215,7 +252,7 @@ struct YesterdayBoard: Sendable {
         if let p {
           let col = x + Int((Double(i) * Double(width - 1) / 55).rounded())
           let row = y + height / 2 - Int(((p - mid) * Double(height - 7) / spread).rounded())
-          if name != "高强度活动" || p > 0 { grid.dot(col, row, last == i ? 9 : color) }
+          if name != "剧烈运动" || p > 0 { grid.dot(col, row, last == i ? 9 : color) }
           var reading = withUnit(formatted(name, p, decimals), unit)
           let levels: (start: Double, end: Double)?
           switch name {
@@ -256,7 +293,7 @@ struct YesterdayBoard: Sendable {
     }
     let totals = days.map(minutes)
     let events = day.activities.values.sorted { $0.start < $1.start }
-    let count = events.isEmpty ? "" : String(events.count) + "×"
+    let count = events.isEmpty ? "" : String(events.count) + "次"
     let elapsed = DayReview.number(totals.last!)
     let profile = FitnessHistory(archive)
     func source(_ kind: FitnessTrend.Kind) -> [Double?] {
@@ -266,6 +303,18 @@ struct YesterdayBoard: Sendable {
     }
     func field(_ key: String) -> [Double?] { days.map { $0.last[key]?.value } }
     typealias Detail = (String, String, Int, [Double?])
+
+    func reading(_ value:String,_ unit:String,at x:Int,center y:Int,ink:Int) {
+      let missing=value=="--"
+      let text=value.utf16.contains{$0>=0x4E00 && $0<=0x9FFF}
+      let size=text ? TypeSize.text:TypeSize.number
+      grid.leading(value,x,y-(text ? 5:missing ? 7:6),missing ? 14:ink,size)
+      guard !missing,!unit.isEmpty else{return}
+      let edge=x+Instrument.inkWidth(value,size)
+      // A Chinese unit fills nine rows. Latin units share the digit baseline.
+      let chinese=unit=="步" || unit=="次"
+      grid.leading(unit,edge+(chinese ? 1:2),y-(chinese ? 5:4),10,TypeSize.unit)
+    }
 
     let icons = Instrument.metricIcons
     let moon = [28, 48, 96, 96, 98, 51, 31, 14]
@@ -286,7 +335,7 @@ struct YesterdayBoard: Sendable {
     let gain = formatted("睡眠电量",levels.map { $0.end - $0.start },1)
     func metricTitle(_ name: String, _ icon: [Int], _ x: Int, _ y: Int, _ ink: Int) {
       grid.icon(icon, x, y + 1, ink)
-      grid.leading(name, x + 13, y, 9)
+      grid.leading(name, x + 13, y, 9,TypeSize.text)
     }
     // One sleep period, one score, one energy change. The dated 56-day
     // comparison still uses completed days, without borrowing their values.
@@ -320,10 +369,10 @@ struct YesterdayBoard: Sendable {
       }
       if recorded != nil,let stages=night.stageMinutes {
         let length=Self.duration(stages.asleep)
-        let awake="清醒 "+ProfileDay.duration(stages.awake)
+        let awake="清醒"+ProfileDay.duration(stages.awake).replacingOccurrences(of:" ",with:"")
         let deep=Self.duration(stages.deep)
         let percent=Int((Double(stages.deep)*100/Double(stages.asleep)).rounded())
-        let portion="占睡眠 "+String(percent)+"%"
+        let portion="占睡眠"+String(percent)+"%"
         highlights.append(SleepHighlight("睡眠时长",timer,15,length,"",awake,"把浅睡、深睡和快速眼动睡眠相加，扣除中途清醒的时间。"))
         highlights.append(SleepHighlight("深睡时长",[15,48,64,135,136,136,70,48,15],7,deep,"",portion,"手环记录为深睡的时长。占比按深睡分钟数除以睡眠时长计算。"))
         access.append("睡眠时长 "+length+"  "+awake)
@@ -348,7 +397,7 @@ struct YesterdayBoard: Sendable {
         let minutes=Int(item.interval.end.timeIntervalSince(item.interval.start)/60)
         let length=String(format:"%d:%02d",minutes/60,minutes%60)
         grid.inlineReading(length,unit:"",left:14,baseline:108,color:7,maxScale:2,available:86)
-        grid.leading(item.confirmed ? "你确认的":"推测",99,99,6,8)
+        grid.leading(item.confirmed ? "你确认的":"推测",99,99,6,TypeSize.text)
         access.append(leftTitle+" "+length)
       } else {
         let reason = archive.failedFiles > 0 ? "记录未读全" : "暂未收到"
@@ -358,7 +407,7 @@ struct YesterdayBoard: Sendable {
       if fallback==nil || levels != nil {grid.inlineReading(gain,unit:"%",left:rightMetric,baseline:108,color:11,maxScale:2,available:79)}
       if let levels {
         let ends = batteryLevel(levels.start) + " → " + batteryLevel(levels.end)
-        right(ends,columns-16,101,10,8)
+        right(ends,columns-16,99,10)
         access.append(energyName+" " + withUnit(gain,"%") + "  " + ends)
       }
       let leftHelp=durationOnly ? "这一段有记录的时间，按小时和分钟显示。":
@@ -370,7 +419,7 @@ struct YesterdayBoard: Sendable {
       }
     }
     let phaseName=fallback==nil ? "睡眠分期":"电量走势"
-    grid.leading(phaseName,14,scoreY+4,10)
+    grid.leading(phaseName,14,scoreY+4,10,TypeSize.text)
     if fallback==nil {help("睡眠分期",14,scoreY,lineX-18,19)}
     else {regions.append(Hint(x:14,y:scoreY,w:lineX-18,h:19,name:phaseName,text:"只画手环测到的电量。横轴从昨天中午到今天中午。"))}
     access.append(phaseName)
@@ -390,7 +439,7 @@ struct YesterdayBoard: Sendable {
     let dawn=calendar.date(bySettingHour:6,minute:0,second:0,of:today.window.start) ?? rightEdge
     for (i,stamp) in [left,evening,today.window.start,dawn,rightEdge].enumerated() {
       let x=lineX+min(lineW-1,max(0,position(stamp)))
-      grid.center(["12","18","00","06","12"][i],x+(i == 0 ? 4 : i == 4 ? -4 : 0),scoreY-10,10,8)
+      grid.center(["12","18","00","06","12"][i],x+(i == 0 ? 5 : i == 4 ? -5 : 0),scoreY-11,10,TypeSize.text)
       grid.dot(x,scoreY+16,14)
       grid.dot(x,scoreY+17,14)
     }
@@ -441,11 +490,11 @@ struct YesterdayBoard: Sendable {
     func heading(_ name: String, _ row: Int) {
       let y = row - Self.sectionHeight
       grid.rule(y)
-      grid.leading(name, nameX, y + 5, 7, 8)
-      grid.leading("昨日", numberX, y + 5, 10, 8)
+      grid.leading(name, nameX, y + 4, 7, TypeSize.text)
+      grid.leading("昨日", numberX, y + 4, 10, TypeSize.text)
       for (i, tick) in ["00", "06", "12", "18", "24"].enumerated() {
         let x = lineX + Int((Double(lineW - 1) * Double(i) / 4).rounded())
-        grid.center(tick, x + (i == 0 ? 4 : i == 4 ? -4 : 0), y + 5, 10, 8)
+        grid.center(tick, x + (i == 0 ? 5 : i == 4 ? -5 : 0), y + 4, 10, TypeSize.text)
       }
     }
     heading("全天变化", Self.liveStart+added)
@@ -474,9 +523,7 @@ struct YesterdayBoard: Sendable {
       dailyRows.append((name, unit, precision, series))
       metricTitle(name, dailyIcons[i], 14, y + 4, i < 6 ? ink : 7)
       help(name, 14, y, lineX - 18, pace)
-      grid.inlineReading(
-        value, unit: unit, left: numberX, baseline: y + 12, color: ink, maxScale: 1, available: 57,
-        gap: 3)
+      reading(value,unit,at:numberX,center:y+9,ink:ink)
       access.append(name + " " + value + unit)
       let bins = daily.plot(window: day.window, columns: lineW)
       if i == 8 {
@@ -509,6 +556,9 @@ struct YesterdayBoard: Sendable {
         }
         zones.append(Spot(x: lineX, y: y, w: lineW, h: Self.detailPitch, texts: titles))
       } else if let bounds = daily.bounds {
+        // A marker is a single reading. The value column and multi-day
+        // series, in contrast, use that day's mean.
+        let pointName = id=="heartRate" ? "心率":name
         let mid = (bounds.low + bounds.high) / 2
         let spread = max(1, bounds.high - bounds.low)
         let latest = bins.keys.max()
@@ -519,24 +569,30 @@ struct YesterdayBoard: Sendable {
             grid.dot(lineX + i, y + 9 - h, latest == i ? 9 : p.recovered ? 11 : 7)
             let source = p.recovered ? "补录" : "直连"
             titles.append(
-              clock.string(from: p.date) + "   " + name + "   "
-                + DayReview.number(p.value, decimals: precision) + " " + unit + "   " + source)
+              clock.string(from: p.date) + "   " + pointName + "   "
+                + withUnit(DayReview.number(p.value, decimals: precision),unit) + "   " + source)
           } else {
             let time = day.window.start.addingTimeInterval(
               (Double(i) + 0.5) * day.window.end.timeIntervalSince(day.window.start)
                 / Double(lineW))
-            titles.append(clock.string(from: time) + "   " + name + "   缺测")
+            titles.append(clock.string(from: time) + "   " + pointName + "   缺测")
           }
         }
         zones.append(Spot(x: lineX, y: y, w: lineW, h: Self.detailPitch, texts: titles))
       }
 
     }
-    metricTitle(count.isEmpty ? "运动" : "运动 " + count, timer, 14, workout + 4, 7)
-    help("运动", 14, workout, lineX - 18, pace)
-    grid.inlineReading(
-      elapsed, unit: "min", left: numberX, baseline: workout + 12, color: 9, maxScale: 1, available: 57)
-    access.append("运动 " + count + " " + elapsed + " min")
+    metricTitle("运动时长", timer, 14, workout + 4, 7)
+    let countHelp=count.isEmpty ? nil:"当天记录了"+count+"运动，时长相加。少于半分钟的不计。"
+    help("运动时长",14,workout,lineX-18,pace,note:countHelp)
+    reading(elapsed,"min",at:numberX,center:workout+9,ink:9)
+    if !count.isEmpty {
+      let after=numberX+Instrument.inkWidth(elapsed,TypeSize.number)+Instrument.width("min",TypeSize.unit)+8
+      if after+Instrument.width(count,TypeSize.text)<lineX-2 {
+        grid.leading(count,after,workout+4,10,TypeSize.text)
+      }
+    }
+    access.append("运动时长 " + elapsed + "min" + (count.isEmpty ? "":"  "+count))
     var timeTexts = (0..<lineW).map { clock.string(from: instant($0)) + "   无运动记录" }
     for event in events {
       let duration = event.timerSeconds.map { String($0 / 60) + " min" } ?? ""
@@ -553,82 +609,69 @@ struct YesterdayBoard: Sendable {
 
 
     func compact(_ name: String, _ icon: [Int], _ color: Int, _ x: Int, _ y: Int, _ value: String, _ unit: String) {
-      grid.icon(icon, x, y + 4, color)
-      grid.leading(name, x + 12, y + 4, 10, 8)
-      let suffix = value == "--" ? "" : unit
-      let start = x + (wide ? 63:55)
-      let gap = suffix.isEmpty ? 0 : 2
-      let room = third - 6 - (start-x) - Instrument.inkWidth(suffix, 8) - gap
-      let size = [12, 10, 8].first { Instrument.inkWidth(value, $0) <= room } ?? 8
-      grid.leading(value, start, y + 14 - size, value == "--" ? 14 : 9, size)
-      if !suffix.isEmpty { grid.leading(suffix, start + Instrument.inkWidth(value, size) + gap, y + 6, 10, 8) }
-      help(name, x, y, third-6, 20)
+      let center=y+10
+      grid.icon(icon,x,center-4,color)
+      grid.leading(name,x+13,center-5,9,TypeSize.text)
+      // The three value columns share one offset, regardless of label length.
+      let numberOffset=wide ? 63:56
+      reading(value,unit,at:x+numberOffset,center:center,ink:9)
+      let note:[String:String]=[
+        "睡眠心率":"上方睡眠时段内每分钟心率的中位数。",
+        "睡眠呼吸":"上方睡眠时段内每分钟呼吸次数的中位数。",
+        "睡眠压力":"上方睡眠时段内身体压力的中位数。"]
+      help(name, x, y, third-6, 20, note:note[name])
     }
     grid.rule(149+added)
     if let piece=fallback,today.last["sleepQuality"]==nil,today.last["sleepRecovery"]==nil {
       let raw:[(String,[Int],Int,Double?,String)]=[
-        ("心率",icons[0],8,piece.pulse,"bpm"),("身体压力",icons[5],11,piece.stress,"%"),
-        today.last["nightHRV"] != nil ? ("夜间 HRV",icons[2],15,today.last["nightHRV"]?.value,"ms"):
-        ("呼吸频率",icons[1],7,piece.breathing,"brpm")]
+        ("睡眠心率",icons[0],8,piece.pulse,"bpm"),("睡眠压力",icons[5],11,piece.stress,"%"),
+        today.last["nightHRV"] != nil ? ("夜间HRV",icons[2],15,today.last["nightHRV"]?.value,"ms"):
+        ("睡眠呼吸",icons[1],7,piece.breathing,"brpm")]
       for (i,r) in raw.filter({$0.3 != nil}).enumerated() {
-        let value=DayReview.number(r.3,decimals:r.0=="呼吸频率" ? 1:0)
+        let value=DayReview.number(r.3,decimals:["睡眠呼吸","夜间HRV"].contains(r.0) ? 1:0)
         compact(r.0,r.1,r.2,14+third*i,153+added,value,r.4)
         access.append(r.0+" "+value+" "+r.4)
       }
     } else {
       compact("睡眠质量", star, 7, 14, 153+added, DayReview.number(today.last["sleepQuality"]?.value), "%")
       compact("睡眠恢复", [120, 132, 258, 263, 0, 448, 129, 66, 60], 6, 14+third*1, 153+added, DayReview.number(today.last["sleepRecovery"]?.value), "%")
-      compact("夜间 HRV", icons[2], 15, 14+third*2, 153+added, DayReview.number(today.last["nightHRV"]?.value, decimals: 1), "ms")
+      compact("夜间HRV", icons[2], 15, 14+third*2, 153+added, DayReview.number(today.last["nightHRV"]?.value, decimals: 1), "ms")
     }
     grid.rule(176+added)
     grid.center("昨日   " + day.window.dateLabel(yesterday:true),columns/2,181+added,10)
     grid.rule(194+added)
     compact("静息心率", icons[0], 8, 14, 198+added, DayReview.number(field("dayRestingHR")[55]), "bpm")
     compact("累计步数", steps, 7, 14+third*1, 198+added, DayReview.number(dailyRows[6].3[55]), "步")
-    compact("高强度活动", active, 11, 14+third*2, 198+added, DayReview.number(dailyRows[8].3[55]), "min")
+    compact("剧烈运动", active, 11, 14+third*2, 198+added, DayReview.number(dailyRows[8].3[55]), "min")
     let sleepRows: [Detail] = [
       ("睡眠总分", "%", 0, scores), ("睡眠电量", "%", 1, charge),
       ("睡眠质量", "%", 0, quality), ("睡眠恢复", "%", 0, recovery),
-      ("睡眠需求", "", 0, field("sleepNeed")), ("小睡", "min", 0, days.map(napMinutes)),
+      ("睡眠需求", "", 0, field("sleepNeed")), ("小睡时间", "min", 0, days.map(napMinutes)),
       ("睡眠中断", "", 0, field("disruptionSeverity")), ("醒来次数", "次", 0, field("awakenings")),
+      ("快速眼动", "", 0, nights.map{$0.rem}),
     ]
     let nightRows: [Detail] = [
-      ("夜间 HRV", "ms", 1, field("nightHRV")), ("静息心率", "bpm", 0, field("dayRestingHR")),
+      ("夜间HRV", "ms", 1, field("nightHRV")), ("静息心率", "bpm", 0, field("dayRestingHR")),
       ("睡眠心率", "bpm", 0, source(.nightPulse)), ("睡眠呼吸", "brpm", 1, source(.breathing)),
       ("睡眠压力", "%", 1, field("sleepStress")), ("皮温偏差", "°C", 2, field("skinDelta")),
-      ("7日 HRV", "ms", 1, field("weeklyHRV")), ("最高 HRV", "ms", 1, field("highHRV")),
-      ("HRV 状态", "", 0, field("hrvStatus")), ("7 天静息", "bpm", 0, field("restingHR")),
+      ("7日HRV", "ms", 1, field("weeklyHRV")), ("最高HRV", "ms", 1, field("highHRV")),
+      ("HRV状态", "", 0, field("hrvStatus")), ("7天静息", "bpm", 0, field("restingHR")),
     ]
-    let scoresByPart: [Detail] = SleepAssessment.fields
-      .filter { [0, 1, 2, 3, 4, 5, 9, 10, 14].contains($0.number) }
-      .map { ($0.name, $0.unit, 0, field($0.key)) }
     let other: [Detail] = [
       ("电量消耗", "%", 0, source(.energy)), ("步行缓和", "bpm", 1, source(.drop)),
-      ("HRV 下限", "ms", 1, field("balancedHRVLow")), ("HRV 上限", "ms", 1, field("balancedHRVHigh")),
+      ("HRV下限", "ms", 1, field("balancedHRVLow")), ("HRV上限", "ms", 1, field("balancedHRVHigh")),
       ("7日皮温", "°C", 2, field("skinWeekDelta")),
     ]
-    dailyRows.append(("运动", "min", 0, totals))
+    dailyRows.append(("运动时长", "min", 0, totals))
     let fitness: [Detail] = [
       ("VO₂max", "mL/kg/min", 1, source(.vo2)), ("体能年龄", "yr", 0, source(.age)),
     ]
     func detail(_ item: Detail, x: Int, y: Int, plot: Int, width: Int) {
       let (name, unit, digits, series) = item
-      let reading = series[55]
-      let value = formatted(name, reading, digits)
-      let ink = reading == nil ? 14 : name == "体能年龄" ? 11 : 9
-      let titleSize = Instrument.inkWidth(name, 10) <= 48 ? 10 : 8
-      grid.leading(name, x, y + (titleSize == 10 ? 4 : 5), 10, titleSize)
+      let value=formatted(name,series[55],digits)
+      grid.leading(name,x,y+4,10,TypeSize.text)
       help(name, x, y, plot - x - 1, pace)
-      let suffix = reading == nil ? "" : unit
-      let gap = suffix.isEmpty ? 0 : 2
-      let left = x + detailNumber
-      let available = plot - 3 - Instrument.inkWidth(suffix, 8) - gap - left
-      let size = [12, 10, 8].first { Instrument.inkWidth(value, $0) <= available } ?? 8
-      let baseline = y + 12
-      grid.leading(value, left, baseline - size + 2, ink, size)
-      if !suffix.isEmpty {
-        grid.leading(suffix, left + Instrument.inkWidth(value, size) + gap, baseline - 6, 10, 8)
-      }
+      reading(value,unit,at:x+detailNumber,center:y+9,ink:name=="体能年龄" ? 11:9)
       access.append(name + " " + withUnit(value, unit))
       spark(name, series, unit: unit, decimals: digits, color: name == "体能年龄" ? 11 : 5,
             x: plot, y: y, width: width, height: Self.detailPitch)
@@ -637,23 +680,24 @@ struct YesterdayBoard: Sendable {
     var cursor = workout + pace + 2
     func block(_ title: String, _ list: [Detail], wide: Bool = false) {
       grid.rule(cursor)
-      grid.leading(title, 14, cursor + 5, 7, 8)
-      grid.leading("昨日", 14+detailNumber, cursor + 5, 10, 8)
+      grid.leading(title, 14, cursor + 4, 7, TypeSize.text)
+      grid.leading("昨日", 14+detailNumber, cursor + 4, 10, TypeSize.text)
       if !wide {
-        right(span, 5+pairWidth, cursor + 5, 7)
-        grid.leading("昨日", 14+pairWidth+detailNumber, cursor + 5, 10, 8)
+        right(span, 5+pairWidth, cursor + 4, 7)
+        grid.leading("昨日", 14+pairWidth+detailNumber, cursor + 4, 10, TypeSize.text)
       }
-      right(span, columns-15, cursor + 5, 7)
+      right(span, columns-15, cursor + 4, 7)
       cursor += Self.sectionHeight
       for (j, item) in list.enumerated() {
         let x = wide ? 14 : 14 + (j % 2) * pairWidth
         let y = cursor + (wide ? j : j / 2) * pace
-        detail(item, x: x, y: y, plot: wide ? lineX+12 : x+detailPlot, width: wide ? lineW-12:detailWidth)
+        let plot=wide ? lineX+12:x+detailPlot
+        let single=wide || (j==list.count-1 && j%2==0 && item.0=="快速眼动")
+        detail(item,x:x,y:y,plot:plot,width:single ? columns-15-plot:detailWidth)
       }
       cursor += (wide ? list.count : (list.count + 1) / 2) * pace
     }
     block("睡眠趋势", sleepRows)
-    block("睡眠分项", scoresByPart)
     block("夜间体征", nightRows)
     block("体征与活动", dailyRows)
     block("恢复与体能", other)
@@ -677,31 +721,33 @@ private extension Instrument {
 
 extension Instrument {
   static let shortNotes: [String: String] = [
-    "屏幕使用":"今天用这台 Mac 的总时长。悬停亮点可看每段时间。",
-    "连续工作":"下方看最近一小时。锁屏、熄屏或 3 分钟无操作就重计。",
+    "屏幕使用":"今天用这台Mac的总时长。悬停亮点可看每段时间。",
+    "连续工作":"下方看最近一小时。锁屏、熄屏或3分钟无操作就重计。",
     "睡眠总分": "看时长、深浅睡、快速眼动、身体压力和夜间醒来情况。",
     "睡眠质量": "睡得稳不稳，看睡眠阶段、心跳变化和夜里醒来情况。",
     "睡眠恢复": "睡着时身体有多放松，看夜里的压力和恢复。",
     "睡眠电量": "这一觉身体电量涨了多少。箭头表示升降。",
     "睡眠分期": "从昨天中午到今天中午，按时间看夜间睡眠和小睡。",
-    "夜间 HRV": "整晚心跳间隔的变化程度，单位是毫秒。",
-    "心率": "心脏每分钟跳几次。昨日显示有记录时的平均值。",
+    "夜间HRV": "整晚心跳间隔的变化程度，单位是毫秒。",
+    "实时心率": "手环最近一次测到的心率，每分钟心跳几次。",
+    "平均心率": "每天有记录的每分钟心率取平均，包含活动和休息。",
     "静息心率": "手环记录的当天安静休息时的心率。",
-    "7 天静息": "最近七天的平均静息心率，包含当天。",
-    "呼吸频率": "每分钟呼吸几次，一吸一呼算一次。",
+    "7天静息": "最近七天的平均静息心率，包含当天。",
+    "呼吸频率": "手环最新测得的每分钟呼吸次数。一吸一呼算一次。",
     "心跳间隔": "两次心跳之间隔了多少毫秒。",
     "HRV": "最近一分钟，每次心跳的间隔变化有多大。",
-    "血氧饱和度": "血液里携带氧气的血红蛋白占比。",
+    "SpO₂": "血氧饱和度，血液里携带氧气的血红蛋白占比。",
     "身体电量": "手环估算的精力水平，越高表示精力越充足。",
     "压力指数": "身体承受的压力，数值越高表示压力越大。",
     "累计步数": "从当天零点起，手环一共记了多少步。",
     "消耗热量": "全天消耗的热量，包括休息和活动，单位是千卡。",
-    "高强度活动": "手环自动记录。短柱只标出累计分钟数增加的时刻。",
+    "剧烈运动": "手环自动记录。短柱只标出累计分钟数增加的时刻。",
     "活动时间": "手环累计的日常活动时长，走动也可能计入。",
     "训练准备度": "手环估算你为训练做好了多少准备。",
-    "运动": "单独记录的运动次数和时长。少于半分钟的不计。",
+    "运动时长": "当天记录的运动一共持续了多久。少于半分钟的不计。",
     "睡眠需求": "建议睡多久，按小时和分钟显示。",
-    "小睡": "这一天几次小睡加起来有多少分钟。",
+    "小睡时间": "这一天几次小睡合计的分钟数。",
+    "快速眼动": "这一觉处于快速眼动睡眠的总时长，按小时和分钟显示。",
     "睡眠心率": "睡着时的典型心率，每分钟心跳次数的中位数。",
     "睡眠呼吸": "睡着时每分钟呼吸次数的中位数。",
     "睡眠中断": "整晚睡眠受干扰的程度，分为无、低、中、高。",
@@ -709,24 +755,15 @@ extension Instrument {
     "睡眠压力": "睡着期间身体的平均压力水平。",
     "皮温偏差": "夜间手腕皮肤温度比自己平时高或低多少。",
     "7日皮温": "手环记录的七天平均皮温偏差。",
-    "7日 HRV": "手环给出的近七天夜间 HRV 平均值。",
-    "最高 HRV": "睡眠中各个五分钟时段的 HRV 最高值。",
-    "HRV 状态": "近期心跳间隔的变化与自己平时相比如何。",
-    "HRV 下限": "手环根据个人历史给出的 HRV 平衡范围下限。",
-    "HRV 上限": "手环根据个人历史给出的 HRV 平衡范围上限。",
+    "7日HRV": "手环给出的近七天夜间HRV平均值。",
+    "最高HRV": "睡眠中各个五分钟时段的HRV最高值。",
+    "HRV状态": "近期心跳间隔的变化与自己平时相比如何。",
+    "HRV下限": "手环根据个人历史给出的HRV平衡范围下限。",
+    "HRV上限": "手环根据个人历史给出的HRV平衡范围上限。",
     "电量消耗": "对比9点与18点的身体电量。↓表示消耗，↑表示回升。",
     "步行缓和": "走路结束五到十分钟后，心率降了多少。",
     "VO₂max": "最大摄氧量，每公斤体重每分钟最多能利用多少氧气。",
     "体能年龄": "按男性参考表，把步行估算的心肺体能换算成年龄。",
-    "睡眠时长分": "手环给这次睡眠时长打的分。",
-    "深睡评分": "手环给深睡时间打的分。",
-    "浅睡评分": "手环给浅睡时间打的分。",
-    "快速眼动分": "手环给快速眼动睡眠时长打的分。",
-    "清醒综合分": "综合夜里醒了几次、总共清醒了多久。",
-    "清醒时长分": "手环根据夜里醒着的总时长给出的分数。",
-    "醒来次数分": "手环对夜里醒来次数的评价，分越高越好。",
-    "睡眠中断分": "手环根据睡眠被打断的情况给出的分数。",
-    "睡眠躁动分": "手环根据睡着时翻动不安的程度给出的分数。",
   ]
   static func metricExplanation(_ name: String) -> String { shortNotes[name] ?? name }
 }

@@ -39,7 +39,7 @@ final class PulseUpdater: ObservableObject {
             try? Data(version.utf8).write(to: marker, options: [.withoutOverwriting])
         }
     }
-    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0" }
+    var currentVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.1" }
     var displayVersion: String { currentVersion }
     var parsedRepository: PulseRepository? { PulseRepository(repository) }
     // No launch argument or Info.plist can substitute release metadata or binaries.

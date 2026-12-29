@@ -90,7 +90,7 @@ struct PanelNotes {
 }
 
 extension Instrument {
-  static let headings = ["体征分析", "询问", "手环连接", "客户端更新", "退出程序"]
+  static let headings = ["体征分析", "询问", "手环连接", "客户端更新"]
   mutating func drawerBar(_ tab: Int, demo: Bool) {
     rule(0)
     let note = (tab == 0 || tab == 1) ? (demo ? "模拟解读" : "Codex") : ""

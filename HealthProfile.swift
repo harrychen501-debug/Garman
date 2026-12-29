@@ -174,7 +174,7 @@ struct HealthProfile: Sendable {
     func track(_ key:String)->[Double?] {list.map{$0.last[key]?.value}}
     let metrics=[
       Row("睡眠总分","%",track("sleepScore")),Row("睡眠电量","%",energy),
-      Row("夜间 HRV"," ms",track("nightHRV")),Row("静息心率"," bpm",track("dayRestingHR")),
+      Row("夜间HRV"," ms",track("nightHRV")),Row("静息心率"," bpm",track("dayRestingHR")),
       Row("每天步数","步",steps)]
     rows=metrics.filter{!$0.recent.isEmpty || !$0.usual.isEmpty}
     recentFinding=metrics.compactMap(\.finding).first
@@ -238,7 +238,7 @@ struct HealthProfile: Sendable {
   }
   static let example=demonstration()
   static func observation(_ result:PersonalAnalysis.Comparison)->String {
-    let label=result.name=="整晚 HRV" ? "夜间 HRV" : result.name
+    let label=result.name=="整晚 HRV" ? "夜间HRV" : result.name
     if !result.changed {return label+"差不多。"}
     let delta=Row.rounded(result.withEvent,result.unit)-Row.rounded(result.without,result.unit)
     return label+"通常"+(delta>0 ? "高 ":"低 ")+Row.value(abs(delta),result.unit)+"。"

@@ -43,9 +43,14 @@ struct Instrument: Sendable {
     "daily.vigorousIntensityMinutes", "floors", "activeTime", "trainingReadiness",
   ]
   static let labels = [
-    "心率", "呼吸频率", "心跳间隔", "血氧饱和度", "身体电量", "压力指数", "累计步数", "消耗热量", "高强度活动", "楼层", "活动时间",
+    "平均心率", "呼吸频率", "心跳间隔", "SpO₂", "身体电量", "压力指数", "累计步数", "消耗热量", "剧烈运动", "楼层", "活动时间",
     "训练准备度",
   ]
+  static func liveLabel(_ i:Int)->String {
+    if i==0 {return "实时心率"}
+    if i==2 {return "HRV"}
+    return labels[i]
+  }
   static let units = [
     "bpm", "brpm", "ms", "%", "%", "%", "steps", "kcal", "min", "floors", "min",
     "%",
@@ -186,9 +191,9 @@ struct Instrument: Sendable {
     tab: Int, variability: LiveHRV.Display, extra: [Int] = [], battery: Int? = nil,
     charging: Bool = false, batteryTime: String? = nil,
     date: ReviewWindow = DayReview.example.window, mode: String? = nil, update: Bool = false,
-    screen:ScreenTimeline?=nil
+    screen:ScreenTimeline?=nil,compactBody:Bool=false
   ) {
-    header(connected: connected, demo: demo, battery: battery, charging: charging,showChatEntry:columns==Self.homeWidth)
+    header(connected: connected, demo: demo, battery: battery, charging: charging)
     dateRail(date, yesterday: false, mode: mode, update: update)
     let icons = Self.metricIcons
     let margin = (columns-Self.width)/2
@@ -197,7 +202,7 @@ struct Instrument: Sendable {
       let edge = wide ? (i<3 ? Self.homeLeft:Self.homeRight) : (i<3 ? 14:256)
       let y = 76 + (i % 3) * 78
       let ink = Self.metricInk[i]
-      let title = i == 2 ? "HRV" : Self.labels[i]
+      let title = Self.liveLabel(i)
       let mask = icons[i].reduce(0, |)
       let first = (0..<9).first { mask & (256 >> $0) != 0 } ?? 0
       icon(icons[i], edge - first, y + 1, ink)
@@ -214,7 +219,7 @@ struct Instrument: Sendable {
         available: i < 3 ? 85 : 82)
       plot(i == 2 ? variability.plot : plots[i], edge, y + 52, connected ? ink : 14, metric: i)
     }
-    let large=wide && screen != nil
+    let large=wide && screen != nil && !compactBody
     let originY=wide ? Self.homeFigureY:Self.figureY
     let radius=large ? 85.0:66.0
     for i in 0..<120 {
@@ -230,7 +235,7 @@ struct Instrument: Sendable {
       let a = Double(i) * Double.pi / 55
       dot(176 + margin + Int((large ? 51.0:40.0) * cos(a)), originY + (large ? 260:203) + Int((large ? 6.0:5.0) * sin(a)), 2)
     }
-    let foot=wide ? Self.profileY(large):295
+    let foot=wide ? Self.profileY(screen != nil):295
     center("健康档案",columns/2-4,foot,7)
     for i in 0...4 {
       dot(columns/2+23+i,foot+1+i,7)
@@ -281,19 +286,45 @@ struct Instrument: Sendable {
     }
   }
 
-  // The divider control uses the same 3-pixel lamps as the header chevron.
-  static func chatHandle(_ hover:Bool)->Instrument {
-    var button=Instrument(24,columns:14)
-    for y in 0..<24 {
-      for x in 0..<14 {
-        let edge=x==0 || x==13 || y==0 || y==23
-        button.dot(x,y,edge ? (hover ? 7:14):(hover ? 16:0))
-      }
-    }
-    for row in 0..<10 {
-      let x=4+min(abs(row-4),abs(row-5))
-      button.dot(x,7+row,7)
+  // The same button faces the direction of the action. No text in the divider.
+  static func chatHandle(_ hover:Bool,open:Bool,unread:Bool=false)->Instrument {
+    var button=Instrument(12,columns:24)
+    let ink=hover ? 9:7
+    for dx in -5...5 {button.dot(12+dx,open ? 3+abs(dx):8-abs(dx),ink)}
+    if unread && !open {
+      for y in 2...4 {for x in 21...23 {button.dot(x,y,11)}}
     }
     return button
+  }
+}
+
+// Keep the arrow and composer on screen while either page scrolls separately.
+// The popover is anchored at the top. Moving the separator up grows the chat by
+// the same distance without moving that anchor or scaling either font.
+struct ConversationLayout:Equatable {
+  static let divider:CGFloat = 36
+  static let initial:CGFloat = 0
+  static let minimum:CGFloat = 204
+  let height:CGFloat
+  let top:CGFloat
+  let chat:CGFloat
+  let range:ClosedRange<CGFloat>
+  init(board:CGFloat,drawer:CGFloat,available:CGFloat,open:Bool,preferred:CGFloat) {
+    let limit=max(460,available.rounded(.down))
+    height=min(limit,board+drawer+Self.divider+(open ? 300:0))
+    let shared=height-Self.divider-drawer
+    let minChat=max(Self.minimum,(shared-board).rounded(.up))
+    let maxChat=max(minChat,(shared-166).rounded(.down))
+    range=minChat...maxChat
+    // With no saved size, end at a row boundary. The screen-use strip
+    // and the totals stay intact on common laptop display sizes.
+    let breaks:[CGFloat]=[board,653,555,451,336,220]
+    let edge=breaks.first{$0<=board && $0<=shared-minChat} ?? 166
+    let proposed=preferred.isFinite && preferred>0 ? preferred:shared-edge
+    chat=open ? min(maxChat,max(minChat,proposed.rounded())):0
+    top=shared-chat
+  }
+  func dragging(from start:CGFloat,translation:CGFloat)->CGFloat {
+    min(range.upperBound,max(range.lowerBound,(start-translation).rounded()))
   }
 }

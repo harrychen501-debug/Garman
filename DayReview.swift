@@ -106,6 +106,9 @@ enum SleepAssessment {
     Field(11, "awakenings", "醒来次数"),
     Field(15, "sleepStress", "睡眠压力"),
   ]
+  // Preserve the original FIT fields for longitudinal analysis, including
+  // assessments that should never appear as extra readings on screen.
+  static let detailFields = fields.filter { [0,1,2,3,4,5,9,10,14].contains($0.number) }
   static let byKey = Dictionary(uniqueKeysWithValues: fields.map { ($0.key, $0) })
 }
 

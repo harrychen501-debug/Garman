@@ -26,9 +26,22 @@ extension Instrument {
     let h = cells.count / width * 3
     var data = Data(count: w * h * 4)
     data.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+      // Most cells on a page are unlit. Seed the opaque background once
+      // and double the filled span instead of stamping each blank lamp.
+      if !transparent,let base=dst.baseAddress,dst.count>=36 {
+        stamps[0].withUnsafeBytes{blank in
+          base.copyMemory(from:blank.baseAddress!,byteCount:36)
+        }
+        var filled=36
+        while filled<dst.count {
+          let count=min(filled,dst.count-filled)
+          base.advanced(by:filled).copyMemory(from:base,byteCount:count)
+          filled+=count
+        }
+      }
       for i in cells.indices {
         let v = Int(cells[i])
-        if transparent && v == 0 { continue }
+        if v == 0 { continue }
         let start = (i / width * w + i % width) * 12
         stamps[v].withUnsafeBytes { src in
           for row in 0..<3 {
@@ -167,7 +180,7 @@ private struct LiveMetricHints: View {
 
   private var zones: [Zone] {
     var result = (0..<6).map { i in
-      Zone(i == 2 ? "HRV" : Instrument.labels[i], i < 3 ? Instrument.homeLeft : Instrument.homeRight,
+      Zone(Instrument.liveLabel(i), i < 3 ? Instrument.homeLeft : Instrument.homeRight,
            76 + (i % 3) * 78, i < 3 ? 85 : 82, 50, chart: 20)
     }
     if screen != nil {
@@ -231,6 +244,18 @@ private struct LiveMetricHints: View {
   }
 }
 
+// Height is deliberately excluded from bitmap identity. Resizing a
+// viewport, dragging the divider or updating hover feedback reuses the
+// existing image as long as its actual cells and width are unchanged.
+private struct PanelRaster:View,Equatable {
+  let cells:ArraySlice<UInt8>
+  let columns:Int
+  var body:some View {
+    Image(decorative:Instrument.bitmap(Array(cells),width:columns),scale:2)
+      .interpolation(.none)
+  }
+}
+
 private struct BoardScrollOrigin: PreferenceKey {
   static let defaultValue: CGFloat = 0
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
@@ -240,8 +265,8 @@ private struct BoardScrollOrigin: PreferenceKey {
 // The bitmap is rebuilt only when BoardFace receives a new board.
 private struct BoardViewport: View {
   let board: YesterdayBoard
-  let rail: Image
-  let chart: Image
+  let rail: EquatableView<PanelRaster>
+  let chart: EquatableView<PanelRaster>
   let contentHeight: CGFloat
   let viewport: CGFloat
   let active: Bool
@@ -321,10 +346,9 @@ private struct BoardFace: View, Equatable {
   }
   var body: some View {
     let rows = board.panel.pixels.count / board.panel.columns - YesterdayBoard.footerHeight
-    func image(_ range: Range<Int>) -> Image {
-      let cells = board.panel.pixels[(range.lowerBound * board.panel.columns)..<(range.upperBound * board.panel.columns)]
-      return Image(decorative: Instrument.bitmap(Array(cells), width: board.panel.columns), scale: 2)
-        .interpolation(.none)
+    func image(_ range: Range<Int>) -> EquatableView<PanelRaster> {
+      let cells=board.panel.pixels[(range.lowerBound*board.panel.columns)..<(range.upperBound*board.panel.columns)]
+      return PanelRaster(cells:cells,columns:board.panel.columns).equatable()
     }
     let railHeight = CGFloat(64 - Instrument.headerHeight) * 1.5
     return BoardViewport(
@@ -511,22 +535,6 @@ private struct ReviewSnapshot {
   }
 }
 
-// The hit area is wider than the ink. It lives inside the two gutters,
-// independent of the scroll position or the selected dashboard page.
-private struct ChatFoldHandle:View {
-  let close:()->Void
-  @State private var hovered=false
-  private static let normal=Instrument.chatHandle(false).image
-  private static let lit=Instrument.chatHandle(true).image
-  var body:some View {
-    Button(action:close) {
-      (hovered ? Self.lit:Self.normal)
-        .frame(width:34,height:50).contentShape(Rectangle())
-    }.buttonStyle(.plain).onHover{hovered=$0}
-      .accessibilityLabel("收起对话").help("收起对话")
-  }
-}
-
 @MainActor struct CRTPanel: View {
   @ObservedObject var model: AppModel
   @ObservedObject private var band: WatchBluetooth
@@ -534,6 +542,9 @@ private struct ChatFoldHandle:View {
   @StateObject private var chat = ConversationModel()
   @ObservedObject private var profileSources=ProfileSources.shared
   @State private var chatOpen = false
+  @State private var preferredChatHeight:CGFloat
+  @State private var dragOrigin:CGFloat?
+  private static let heightKey="conversationHeight"
   @State private var unseen = false
   private let dashboardWidth=CGFloat(Instrument.homeWidth)*1.5
   @State private var pinned = false
@@ -561,11 +572,16 @@ private struct ChatFoldHandle:View {
     self.onDismiss = onDismiss
     self.onSize = onSize
     self.onPin = onPin
+    let stored=(AppPreferences.shared.object(forKey:Self.heightKey) as? NSNumber)?.doubleValue
+    let height=model.preview ? ConversationLayout.initial:CGFloat(stored ?? Double(ConversationLayout.initial))
+    _preferredChatHeight=State(initialValue:height)
     _tab = State(initialValue: !model.preview && !model.bluetooth.hasSavedWatch ? 2 : -1)
     if model.preview && PulseRuntime.isDevelopmentBuild {
       let args=CommandLine.arguments
       let conversations=["conversation","report","expanded","long","verbose","note","retry","search","habit"]
       _chatOpen=State(initialValue:conversations.contains{args.contains("--"+$0+"-showcase")})
+      if args.contains("--expanded-showcase") {_preferredChatHeight=State(initialValue:510)}
+      if args.contains("--small-chat-showcase") {_preferredChatHeight=State(initialValue:216)}
       _yesterday=State(initialValue:args.contains("--history-showcase"))
       _healthOpen=State(initialValue:args.contains("--profile-showcase"))
       _disconnected=State(initialValue:args.contains("--offline-showcase"))
@@ -736,15 +752,21 @@ private struct ChatFoldHandle:View {
   private var drawerHeight:CGFloat {
     guard tab>=0 && !healthOpen else{return 0}
     let expanded=tab==2 && linked && !model.preview
-    let space=availableHeight-dashboardHeight
-    return expanded ? min(236,max(182,space)):min(180,max(116,space))
+    let requested:CGFloat = expanded ? 210:144
+    return min(requested,max(116,availableHeight-ConversationLayout.divider-166-(chatOpen ? ConversationLayout.minimum:0)))
   }
-  // Switching pages leaves both panes anchored. The historical board scrolls
-  // inside the same height. Extra rows and settings get their own space.
+  private var layout:ConversationLayout {
+    ConversationLayout(board:dashboardHeight,drawer:drawerHeight,
+      available:drawerHeight>0 ? max(534,availableHeight):availableHeight,open:chatOpen,preferred:preferredChatHeight)
+  }
   private var pageHeight:CGFloat {
-    if yesterday {return dashboardHeight - 54 - PanelSpace.edge}
-    return dashboardHeight - 54
+    let top=layout.top
+    guard yesterday else{return top-54}
+    // Keep the last visible metric whole without moving the chat rail.
+    let board=model.preview ? YesterdayBoard.desktop:projection
+    return (board?.visibleHeight(available:top) ?? (top-PanelSpace.edge))-54
   }
+  private var homeContentHeight:CGFloat {dashboardHeight-54}
   private var streamLabel: String? {
     guard !model.preview else { return nil }
     switch band.dataState {
@@ -759,22 +781,19 @@ private struct ChatFoldHandle:View {
     var grid = Instrument(36,columns:Instrument.homeWidth)
     grid.header(
       connected: linked, demo: model.preview, battery: battery,
-      charging: !model.preview && band.batteryCharging == true, pending: streamLabel,showChatEntry:!chatOpen)
-    if !chatOpen {grid.conversationEntry(unread:unseen)}
-    let dx=Instrument.homeWidth-Instrument.width-(chatOpen ? 0:72)
+      charging: !model.preview && band.batteryCharging == true, pending: streamLabel)
+    let dx=Instrument.homeWidth-Instrument.width
     let power = (linked ? battery : nil).map { "，电量 \($0)%" } ?? ""
     return ZStack(alignment: .topLeading) {
       grid.image.accessibilityLabel((model.preview ? (linked ? "CIRQA 已连接" : "CIRQA 已断开") : band.dataStatus) + power)
       hit("手环连接", 273+dx, 0, 37, 35) { choose(2) }
-      hit("退出程序", 311+dx, 0, 39, 35) { choose(4) }
-      if !chatOpen {hit("展开对话",Instrument.homeWidth-70,0,70,35) {chatOpen=true}}
+      hit("收回菜单栏",311+dx,0,39,35) {onDismiss()}
     }.frame(width: dashboardWidth, height: 54)
   }
-  private func section(_ grid: Instrument) -> Image {
+  private func section(_ grid: Instrument) -> some View {
     let a = Instrument.headerHeight * grid.columns
     let b = grid.pixels.count - 37 * grid.columns
-    return Image(decorative: Instrument.bitmap(Array(grid.pixels[a..<b]), width: grid.columns), scale: 2)
-      .interpolation(.none)
+    return PanelRaster(cells:grid.pixels[a..<b],columns:grid.columns).equatable()
   }
   private func bodyBatteryTime(_ now:Date) -> String? {
     guard let sample=model.energyReading(at:now),sample.showTime else{return nil}
@@ -792,9 +811,9 @@ private struct ChatFoldHandle:View {
       values: values, plots: (0..<6).map { $0 == 2 ? [:] : samples($0, t) }, connected: linked,
       demo: model.preview,
       tab: tab, variability: variability, extra: extra, battery: battery, batteryTime: bodyBatteryTime(t), date: date,
-      mode: model.preview ? mode.label : nil, update: hasUpdate,screen:screenUse)
+      mode: model.preview ? mode.label : nil, update: hasUpdate,screen:screenUse,compactBody:compactBody)
     let spoken = (Instrument.visible + extra).filter { !values[$0].isEmpty }.map {
-      Instrument.labels[$0] + values[$0] + Instrument.units[$0]
+      ($0==0 ? Instrument.liveLabel($0):Instrument.labels[$0]) + values[$0] + Instrument.units[$0]
     }
     let details =
       (linked ? variability.spoken + "，" : "手环已断开，") + spoken.joined(separator: "，")
@@ -832,10 +851,14 @@ private struct ChatFoldHandle:View {
     tab = -1
     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) { yesterday = back }
   }
+  // Use the existing small scan on a short monitor, based on the screen
+  // rather than the mouse position so the body never jumps during a drag.
+  private var compactBody:Bool {showScreen && chatOpen && availableHeight<795}
+  private var largeBody:Bool {showScreen && !compactBody}
   private var figureBox:CGRect {
-    let w=CGFloat(ScanBody.width(showScreen))*1.5
+    let w=CGFloat(ScanBody.width(largeBody))*1.5
     return CGRect(x:(dashboardWidth-w)/2,y:CGFloat(Instrument.homeFigureY-Instrument.headerHeight)*1.5,
-                  width:w,height:CGFloat(ScanBody.height(showScreen))*1.5)
+                  width:w,height:CGFloat(ScanBody.height(largeBody))*1.5)
   }
   private func canSlide(_ value: DragGesture.Value) -> Bool {
     if !yesterday && figureBox.contains(value.startLocation) {return false}
@@ -866,7 +889,7 @@ private struct ChatFoldHandle:View {
   private func explanation(_ i: Int) -> String {
     let units = ["次/分", "次/分", "毫秒", "%", "%", "%"]
     let bounds = Instrument.trendRanges[i]
-    let trend = "最近 15 分钟，每约 11 秒落一个点。图上固定范围 \(bounds.lowerBound)–\(bounds.upperBound)\(units[i])，超出时贴边显示。"
+    let trend = "最近15分钟，每约11秒落一个点。图上固定范围 \(bounds.lowerBound)–\(bounds.upperBound)\(units[i])，超出时贴边显示。"
     guard linked else { return "手环已断开。"+trend }
     if i == 4, let time=bodyBatteryTime(Date()) {
       return "手环在 " + time + " 发来这个电量。两次更新有时会隔半小时以上。"+trend
@@ -879,7 +902,7 @@ private struct ChatFoldHandle:View {
       if let reason = model.metricNotes[kind] { return reason + "。"+trend }
       if let p = model.metrics[kind], p.origin == .watch, let since = band.connectedSince,
         p.timestamp >= since, now.timeIntervalSince(p.timestamp) > kind.definition.freshness {
-        return "读数已超过 " + String(Int(kind.definition.freshness)) + " 秒，等待新数据。"+trend
+        return "读数已超过" + String(Int(kind.definition.freshness)) + "秒，等待新数据。"+trend
       }
       return "本次连接暂未收到有效读数。"+trend
     }
@@ -892,37 +915,39 @@ private struct ChatFoldHandle:View {
           .help(explanation(i)).accessibilityHidden(true)
           .offset(x: CGFloat(i < 3 ? Instrument.homeLeft : Instrument.homeRight)*1.5, y: CGFloat(126 - Instrument.headerHeight + (i % 3) * 78) * 1.5)
       }
-      LiveMetricHints(screen:screenUse,extra: extra, height: pageHeight, active: model.menuPresented && !yesterday)
-    }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
+      LiveMetricHints(screen:screenUse,extra: extra, height: homeContentHeight, active: model.menuPresented && !yesterday)
+    }.frame(width: dashboardWidth, height: homeContentHeight, alignment: .topLeading)
   }
 
   private var todayPane: some View {
     ZStack(alignment: .topLeading) {
       todayFace()
       Scanner(
-        large:showScreen,active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
+        large:largeBody,active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
         energy: live(4), stepped: model.preview ? demoStep : step.flashedAt,
         snapshot:model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview")
       )
       .offset(x:figureBox.minX,y:figureBox.minY)
       metricHelp
       if hasUpdate { hit("可用更新", Instrument.homeWidth-58, 0, 58, 28) { choose(3) } }
-      hit("昨日", 0, 0, 54, 28) { changeDay(true) }
       hit("健康档案", Instrument.homeWidth/2-40,Instrument.profileY(showScreen)-5-Instrument.headerHeight,80,21) { tab = -1; healthOpen = true }
       if model.preview { hit("切换静息、活动、缺测和恢复波动", Instrument.homeWidth-114, 0, 114, 28) { changeDemo() } }
-    }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
+    }.frame(width: dashboardWidth, height: homeContentHeight, alignment: .topLeading)
   }
   private var reviewPane: some View {
     ZStack(alignment: .topLeading) {
       reviewFace()
-      hit("实时", Instrument.homeWidth-76, 0, 76, 28) { changeDay(false) }
     }.frame(width: dashboardWidth, height: pageHeight, alignment: .topLeading)
   }
   private var pages: some View {
     ZStack(alignment: .topLeading) {
       reviewPane.frame(width:dashboardWidth).offset(x: (yesterday ? 0 : -dashboardWidth) + sliding)
         .allowsHitTesting(yesterday).accessibilityHidden(!yesterday)
-      todayPane.offset(x: (yesterday ? dashboardWidth : 0) + sliding)
+      ScrollView(.vertical) {
+        todayPane
+      }.frame(width:dashboardWidth,height:pageHeight)
+        .scrollDisabled(pageHeight>=homeContentHeight)
+        .offset(x: (yesterday ? dashboardWidth : 0) + sliding)
         .allowsHitTesting(!yesterday).accessibilityHidden(yesterday)
     }.frame(width: dashboardWidth, height: pageHeight).contentShape(Rectangle()).clipped()
       .simultaneousGesture(swipe)
@@ -930,12 +955,6 @@ private struct ChatFoldHandle:View {
   }
 
   private func choose(_ i: Int) {
-    if i == 4 {
-      chat.cancel()
-      onDismiss()
-      model.onQuit?()
-      return
-    }
     guard i==2 || (i==3 && !yesterday) else {return}
     healthOpen=false
     tab=tab==i ? -1:i
@@ -1051,38 +1070,46 @@ private struct ChatFoldHandle:View {
           syncing:band.isTransferringFiles,day:date,pin:{sticky in onPin(sticky || pinned)},
           close:{healthOpen=false})
           .id(model.localHistoryGeneration).id(band.reviewArchiveID)
-          .frame(width:dashboardWidth,height:dashboardHeight-54)
+          .frame(width:dashboardWidth,height:layout.top-54)
       } else {
         pages
-        if yesterday {Color.clear.frame(height:PanelSpace.edge).accessibilityHidden(true)}
+        if yesterday {Color.clear.frame(height:max(0,layout.top-54-pageHeight)).accessibilityHidden(true)}
         if tab>=0 {drawer.frame(width:528,height:drawerHeight,alignment:.topLeading)}
       }
-    }.frame(width:dashboardWidth,height:dashboardHeight+drawerHeight,alignment:.top)
-  }
-  private var sideWidth:CGFloat {
-    max(396,min(486,availableWidth-dashboardWidth-1))
+    }.frame(width:dashboardWidth,height:layout.top+drawerHeight,alignment:.top).clipped()
   }
   private var canvasSize:CGSize {
-    let width=dashboardWidth + (chatOpen ? sideWidth+1 : 0)
-    return CGSize(width:width,height:dashboardHeight+drawerHeight)
+    CGSize(width:dashboardWidth,height:layout.height)
+  }
+  private func resizeChat(_ translation:CGFloat,_ ended:Bool) {
+    guard chatOpen else{return}
+    let split=layout
+    let initial=dragOrigin ?? split.chat
+    if !ended && dragOrigin==nil {dragOrigin=initial}
+    let scale=min(1,min(availableWidth/dashboardWidth,availableHeight/split.height))
+    let height=split.dragging(from:initial,translation:translation/scale)
+    if height != split.chat {preferredChatHeight=height}
+    if ended {
+      dragOrigin=nil
+      if !model.preview,height != initial {
+        AppPreferences.shared.set(Double(height),forKey:Self.heightKey)
+      }
+    }
   }
   private func panes(_ natural:CGSize)->some View {
-    HStack(alignment:.top,spacing:0) {
+    VStack(spacing:0) {
       dashboard
+      ConversationDivider(open:chatOpen,unread:unseen,toggle:{chatOpen.toggle()},resize:resizeChat)
       if chatOpen {
-        Rectangle().fill(ChatInk.rule).frame(width:1,height:natural.height)
         ConversationPane(chat:chat,model:model,mode:mode,online:linked,
-            expanded:$chatOpen,pinned:$pinned,onPin:onPin)
-          .frame(width:sideWidth,height:natural.height)
+            short:layout.chat<246,expanded:$chatOpen,pinned:$pinned,onPin:onPin)
+          .frame(width:dashboardWidth,height:layout.chat).clipped()
       }
     }
-    .overlay(alignment:.leading) {
-      if chatOpen {
-        ChatFoldHandle {chatOpen=false}
-          .offset(x:dashboardWidth+0.5-17)
-      }
+    .onChange(of:chatOpen) {_,visible in
+      dragOrigin=nil
+      if visible {unseen=false;chat.suggest(model,mode:mode,online:linked)}
     }
-    .onChange(of:chatOpen) {_,visible in if visible {unseen=false;chat.suggest(model,mode:mode,online:linked)}}
     .onChange(of:chat.items.last?.id) {old,new in
       if !chatOpen,old != nil,new != nil,chat.items.last?.kind == .observation {unseen=true}
     }
@@ -1109,7 +1136,7 @@ private struct ChatFoldHandle:View {
     }
     .onChange(of: model.menuPresented) { _, shown in
       now = Date()
-      if !shown { step = StepFeedback() } else {
+      if !shown { step = StepFeedback();dragOrigin=nil } else {
         observeSteps()
         chat.activate(model,mode:mode,online:linked)
       }

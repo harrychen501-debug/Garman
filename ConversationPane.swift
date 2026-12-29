@@ -21,14 +21,73 @@ enum ChatInk {
   static let quiet=Color(red:0.57,green:0.71,blue:0.70)
   static let rule=Color(red:0.10,green:0.26,blue:0.26)
   static let fill=Color(red:0.035,green:0.11,blue:0.115)
-  static let headline:Image = {
-    let title="对话"
-    let w=Instrument.width(title)+1
-    var grid=Instrument(12)
-    grid.label(title,0,1,7)
-    let strip=(0..<12).flatMap{row in Array(grid.pixels[(row*352)..<(row*352+w)])}
-    return Image(decorative:Instrument.bitmap(strip,width:w,transparent:true),scale:2).interpolation(.none)
-  }()
+}
+
+// A regular button supports keyboard and VoiceOver activation. Only the
+// lines on its sides resize the split, so a drag cannot also collapse it.
+struct ConversationDivider:View {
+  let open:Bool
+  let unread:Bool
+  let toggle:()->Void
+  let resize:(CGFloat,Bool)->Void
+  @State private var hover=false
+  private static func arrow(_ lit:Bool,_ open:Bool,_ unread:Bool)->Image {
+    let strip=Instrument.chatHandle(lit,open:open,unread:unread)
+    return Image(decorative:Instrument.bitmap(strip.pixels,width:strip.columns,transparent:true),scale:2)
+      .interpolation(.none)
+  }
+  private static let icons=(0..<8).map{arrow($0&1 != 0,$0&2 != 0,$0&4 != 0)}
+  private var line:some View {
+    Rectangle().fill(ChatInk.rule).frame(height:1)
+      .frame(maxWidth:.infinity,maxHeight:.infinity)
+      .overlay {
+        if open {
+          ConversationResizeBar(resize:resize)
+            .help("上下拖动调整对话高度")
+        }
+      }
+  }
+  var body:some View {
+    HStack(spacing:0) {
+      line
+      Button(action:toggle) {
+        Self.icons[(hover ? 1:0)+(open ? 2:0)+(unread ? 4:0)]
+          .frame(width:54,height:ConversationLayout.divider)
+          .contentShape(Rectangle())
+      }.buttonStyle(.plain).onHover{hover=$0}
+        .accessibilityLabel(open ? "收起对话":unread ? "展开对话，有新消息":"展开对话")
+        .help(open ? "收起对话":"展开对话")
+      line
+    }.frame(height:ConversationLayout.divider).padding(.horizontal,PanelSpace.edge)
+      .accessibilityElement(children:.contain)
+      .accessibilityAdjustableAction { direction in
+        guard open else{return}
+        resize(direction == .increment ? -36:36,true)
+      }
+  }
+}
+
+// Use window coordinates. The view itself moves under the pointer during a
+// drag, so measuring its local mouse delta would oscillate between two sizes.
+private struct ConversationResizeBar:NSViewRepresentable {
+  let resize:(CGFloat,Bool)->Void
+  func makeNSView(context:Context)->Grip {Grip(frame:.zero)}
+  func updateNSView(_ view:Grip,context:Context) {view.resize=resize}
+  final class Grip:NSView {
+    var resize:((CGFloat,Bool)->Void)?
+    private var start:CGFloat?
+    override func resetCursorRects() {addCursorRect(bounds,cursor:.resizeUpDown)}
+    override func mouseDown(with event:NSEvent) {start=event.locationInWindow.y}
+    override func mouseDragged(with event:NSEvent) {
+      guard let start else{return}
+      resize?(start-event.locationInWindow.y,false)
+    }
+    override func mouseUp(with event:NSEvent) {
+      guard let start else{return}
+      self.start=nil
+      resize?(start-event.locationInWindow.y,true)
+    }
+  }
 }
 
 private struct ChatGlyph: View {
@@ -78,6 +137,7 @@ private struct QuickButton:ButtonStyle {
   let model:AppModel
   let mode:InstrumentDemo
   let online:Bool
+  var short:Bool=false
   @Binding var expanded:Bool
   @Binding var pinned:Bool
   var onPin:(Bool)->Void
@@ -123,18 +183,18 @@ private struct QuickButton:ButtonStyle {
   }
   var body:some View {
     VStack(alignment:.leading,spacing:0) {
-      HStack(spacing:8) {
-        if chat.browsing {
-          Text(chat.searching ? "查找 · "+chat.search:(chat.notesOnly==true ? "本机笔记":"已标记的记录"))
-            .foregroundStyle(ChatInk.accent).lineLimit(1)
-        } else {ChatInk.headline.accessibilityLabel("对话")}
-        Spacer(minLength:4)
-        if pinned {Text("已固定").font(PanelType.small)}
-        if !chat.memory {Text("记忆已暂停").font(PanelType.small)}
-        if chat.browsing {Text("说「返回」回到对话").font(PanelType.small)}
-      }.foregroundStyle(ChatInk.quiet).frame(height:54)
-        .overlay(alignment:.bottom) {Rectangle().fill(ChatInk.rule).frame(height:1)}
-        .padding(.bottom,PanelSpace.group)
+      if chat.browsing || pinned || !chat.memory {
+        HStack(spacing:8) {
+          if chat.browsing {
+            Text(chat.searching ? "查找 · "+chat.search:(chat.notesOnly==true ? "本机笔记":"已标记的记录"))
+              .foregroundStyle(ChatInk.accent).lineLimit(1)
+          }
+          Spacer(minLength:4)
+          if pinned {Text("已固定")}
+          if !chat.memory {Text("记忆已暂停")}
+          if chat.browsing {Text("说「返回」回到对话").lineLimit(1)}
+        }.font(PanelType.small).foregroundStyle(ChatInk.quiet).frame(height:24)
+      }
       if correctScope {
         if clearing || deleting != nil {
           confirmation
@@ -166,7 +226,7 @@ private struct QuickButton:ButtonStyle {
       if scope==nil && pinned {pinned=false;onPin(false)}
     }
     .onChange(of:chat.note){_,on in if !on {typing=false}}
-    .padding(.horizontal,PanelSpace.edge).padding(.bottom,PanelSpace.edge)
+    .padding(.horizontal,PanelSpace.edge).padding(.bottom,short ? PanelSpace.row:PanelSpace.edge)
     .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
     .font(PanelType.body).foregroundStyle(ChatInk.paper).tint(ChatInk.accent).preferredColorScheme(.dark)
     .task(id:copied) {
@@ -345,7 +405,7 @@ private struct QuickButton:ButtonStyle {
     }.font(PanelType.body).frame(height:30)
   }
   private var composer:some View {
-    VStack(alignment:.leading,spacing:PanelSpace.row) {
+    VStack(alignment:.leading,spacing:short ? PanelSpace.gap:PanelSpace.row) {
       if chat.note {dateRow} else if !chat.browsing {quick}
       HStack(spacing:4) {
         TextField("",text:$chat.draft,prompt:Text(chat.note ? "记下这件事…" : "问我，或告诉我刚才在做什么…").font(PanelType.body).foregroundColor(ChatInk.paper))

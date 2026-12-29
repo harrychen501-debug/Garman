@@ -234,7 +234,7 @@ extension InstrumentDemo {
     if topic.contains("步") || topic.contains("活动") || topic.contains("运动") {
       return self == .moving ? "09:32 到 09:45，你多走了 698 步，心率和呼吸也在这段时间一起上升。" : "截至 09:45，你今天累计走了 \(values[6]) 步。"
     }
-    if topic.contains("氧") { return "这会儿血氧跟你过去几周早上差不多，现在是 \(values[3])%。" }
+    if topic.contains("氧") || topic.contains("SPO₂") || topic.contains("SPO2") { return "这会儿血氧跟你过去几周早上差不多，现在是 \(values[3])%。" }
     if topic.contains("呼吸") { return (self == .moving ? "刚才走动时，呼吸和心率一起加快。" : self == .change ? "这会儿走动很少，呼吸和心率却都比平常这个时间快。" : "呼吸和你平常早上差不多，现在是 15.2 brpm。") }
     if topic.contains("电量") {
       if topic.contains("算") { return "手环根据心跳间隔的变化、身体压力、睡眠和活动来估算还剩多少精力。走动多时通常会消耗，安静休息时也可能慢慢补回来。" }
@@ -280,7 +280,11 @@ extension InstrumentDemo {
       }
     }
     for (key, r) in sample.last { book.add(key, at: r.date, value: r.value, recovered: r.recovered) }
+    // Complete only this synthetic fixture. Keep the sparse demo for gap tests.
     for r in sample.sleep.values { book.add("stage", at: r.date, value: r.value, recovered: true) }
+    for m in 218..<234 {
+      book.add("stage",at:sample.window.start.addingTimeInterval(Double(m*60)),value:2,recovered:true)
+    }
     for activity in sample.activities.values { book.add(activity) }
     for nap in sample.naps { book.add(nap) }
     var recentHeart = [Double](), recentHRV = [Double](), recentTemp = [Double]()
@@ -343,9 +347,11 @@ extension InstrumentDemo {
       let end = 423 + Int(rest*38)
       let low = 32-6*load
       let high = 82+9*rest
-      for m in stride(from: 0, to: end, by: 3) {
-        let cycle = m%92
-        record("stage",m,cycle < 21 ? 3 : cycle > 70 ? 4 : 2)
+      for m in 0..<end {
+        let cycle=m%92
+        let remStart=69+Int((load*5+rest*4).rounded())
+        record("stage",m,cycle<21 ? 3:cycle>remStart ? 4:2)
+        guard m%3==0 else{continue}
         record("heartRate",m,heart+2+round(2*sin(Double(m)/11)))
         record("respiration",m,13.0-0.35*rest+0.25*cos(Double(m)/19))
         record("bodyBattery",m,round(low+(high-low)*Double(m)/Double(end)))
