@@ -5,7 +5,12 @@ import Foundation
 struct BandRecoveryIndex: Sendable {
     let device: String
     private let buckets: [String:[BandTimedSample]]
-    init(device: String, samples: [BandTimedSample]) {
+    private var audit=BandCalorieAudit()
+    func invalidCalorie(_ value:Double, at stamp:Date, for owner:String)->Bool {
+        !owner.isEmpty && owner==device && audit.invalid(value,at:stamp)
+    }
+    init(device: String, samples: [BandTimedSample], audit: BandCalorieAudit = BandCalorieAudit()) {
+        self.audit=audit
         self.device=device
         buckets=Dictionary(grouping:samples,by:\.id).mapValues { $0.sorted { $0.date < $1.date } }
     }
@@ -49,7 +54,9 @@ struct BandReadGate {
         bandReadRevision=revision
         bandReadTask?.cancel()
         let read=Task.detached(priority:.utility) {
-            BandRecoveryIndex(device:device,samples:BandBackfill.load(folder,since:start,through:end))
+            var audit=BandCalorieAudit()
+            let samples=BandBackfill.load(folder,since:start,through:end,calories:&audit)
+            return BandRecoveryIndex(device:device,samples:samples,audit:audit)
         }
         bandReadTask=read
         Task { @MainActor [weak self] in

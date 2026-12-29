@@ -123,6 +123,10 @@ enum BandBackfill {
     /// Read on a background task. Both endpoints are inclusive, and no sample
     /// inherits a file's creation, download or modification time.
     static func load(_ folder: URL, since: Date, through: Date) -> [BandTimedSample] {
+        var audit=BandCalorieAudit()
+        return load(folder,since:since,through:through,calories:&audit)
+    }
+    static func load(_ folder:URL,since:Date,through:Date,calories:inout BandCalorieAudit)->[BandTimedSample] {
         guard since <= through, let files = try? BandFITFile.latest(in: folder) else { return [] }
         var unique = [String: [Date: BandTimedSample]]()
         for file in files {
@@ -132,6 +136,7 @@ enum BandBackfill {
                   let data = try? Data(contentsOf: file.url, options: .mappedIfSafe) else { continue }
             var reader = BandFITSummary(type: file.type)
             guard reader.decode(Array(data), during: since...through), reader.type != 5 else { continue }
+            if reader.type==32 {calories.include(reader.calorieReferences,through:through)}
             // Later versions win if separate files overlap on a metric/second.
             for point in reader.timed {
                 unique[point.id, default: [:]][point.date] = point
@@ -243,6 +248,7 @@ private struct BandFITSummary {
     private var stressRange = SampleRange()
     private var breathRange = SampleRange()
     private(set) var timed = [BandTimedSample]()
+    private(set) var calorieReferences=[BandCalorieAudit.Reference]()
     var collectReview = false
     private(set) var profile:ProfileBasics?
     private(set) var weights=[Date:Double]()
@@ -629,12 +635,32 @@ private struct BandFITSummary {
                     continue
                 }
                 guard let def = defs[local] else { return false }
+                var activities=[Int](),distances=[Int]()
                 row.removeAll(keepingCapacity:true)
                 zones.removeAll(keepingCapacity:true)
                 for f in def.fields {
                     guard pos + f.length <= end else { return false }
                     defer { pos += f.length }
                     let width: Int
+                    if def.message==103 {
+                        // Read only the two corresponding array slots. Never interpret
+                        // a differently typed field as a daily metabolic rate.
+                        switch f.id {
+                        case 1 where f.base==0 && f.length>=2:
+                            activities=[Int(b[pos]),Int(b[pos+1])]
+                        case 3 where f.base==4 && f.length>=4 && f.length%2==0:
+                            distances=[number(pos,2,def.big),number(pos+2,2,def.big)]
+                        case 5 where f.base==4 && f.length==2:
+                            row[5]=number(pos,2,def.big)
+                        case 0,253:
+                            if f.base==6 && f.length==4 {
+                                let raw=number(pos,4,def.big)
+                                if raw != 0xffffffff {row[f.id]=raw}
+                            }
+                        default:break
+                        }
+                        continue
+                    }
                     // FIT 398.1 is float32; retain its bits, including negative offsets.
                     if def.message==398 && (f.id==1 || f.id==2) {
                         if f.base==8 && f.length==4 {row[f.id]=number(pos,4,def.big)}
@@ -676,6 +702,10 @@ private struct BandFITSummary {
                 pos += def.developer
                 guard pos <= end else { return false }
                 let t = clock.resolve(def.message, row, compressed: compressed ? h & 31 : nil)
+                if def.message==103,type==32,t<=cutoff,
+                   let entry=BandCalorieAudit.Reference(timestamp:t,local:row[0],rate:row[5],types:activities,distances:distances) {
+                    calorieReferences.append(entry)
+                }
                 // A Pulse Ox off-wrist status is not an oxygen observation.
                 if def.message != 269 || row[2] != 0 {
                     for (field, value) in row { sample(def.message, field, value, at: t, during: window) }
@@ -702,6 +732,7 @@ extension ReviewArchive {
             guard let data=try? Data(contentsOf:file.url,options:.mappedIfSafe),
                   reader.decode(Array(data),during:start...end) else {failedFiles+=1;continue}
             guard reader.type != 5 else {continue}
+            if reader.type==32 {calorieAudit.include(reader.calorieReferences,through:now)}
             if reader.type==4,let stamp=reader.created,let value=reader.profile {
                 let at=Date(timeIntervalSince1970:Double(stamp)+631065600)
                 if at<=now && at>=start && at<=end && at>(profileFromBand?.stamp ?? .distantPast) {

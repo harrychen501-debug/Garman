@@ -59,7 +59,17 @@ import UniformTypeIdentifiers
     func series(for kind: MetricKind, day: Date? = nil) -> MetricDaySeries? {
         if kind.isOvernightHRV { return hrvReport?.trend(kind) }
         guard let canonical = kind.timelineKind else { return nil }
-        return seriesDays[GarminHealthMetrics.calendarDate(day ?? now)]?[canonical]
+        let raw=seriesDays[GarminHealthMetrics.calendarDate(day ?? now)]?[canonical]
+        guard !preview,canonical.rawValue=="calories",let device=bluetooth.reviewArchiveID,
+              var filtered=raw else{return raw}
+        for i in filtered.points.indices {
+            let p=filtered.points[i]
+            if p.origin == .watch,let v=p.value,bandHistory.invalidCalorie(v,at:p.timestamp,for:device) {
+                filtered.points[i].value=nil
+                filtered.points[i].unavailable="手环静息消耗有误，原读数"+DayReview.number(v)+"千卡"
+            }
+        }
+        return filtered
     }
     func mergeSeries(_ incoming: [MetricKind: MetricDaySeries], day: Date) {
         let key = GarminHealthMetrics.calendarDate(day)

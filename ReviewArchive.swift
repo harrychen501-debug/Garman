@@ -18,6 +18,7 @@ struct ReviewArchive: Sendable {
   var failedFiles = 0
   var invalidRows = false
   var profileFromBand:DatedBasics?
+  var calorieAudit=BandCalorieAudit()
   var confirmedSleep=[String:SleepWindow]()
   var dismissedSleep=Set<String>()
   var today: DayReview { day(0) }
@@ -66,6 +67,10 @@ struct ReviewArchive: Sendable {
           calendar.component(.hour, from: stamp) * 60 + calendar.component(.minute, from: stamp)
       }
       guard minute >= max(0, currentMinute - 15), minute <= currentMinute else { return }
+    }
+    if key=="calories",!recovered,calorieAudit.invalid(value,at:stamp) {
+      days[period.start, default:DayReview(window:period)].rejectCalories(at:stamp,value:value)
+      return
     }
     days[period.start, default: DayReview(window: period)].add(
       key, at: stamp, value: value, recovered: recovered)

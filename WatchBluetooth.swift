@@ -146,6 +146,32 @@ final class WatchBluetooth: NSObject, ObservableObject {
         alarmBusy = false
     }
 
+    @Published private(set) var profileBusy = false
+    var supportsProfile: Bool {
+        isConnected && session?.deviceInfo?.productNumber==5019 && bandArchiveID != nil
+    }
+    func syncProfile(_ values:ProfileSettings, device:String, link:Date,
+                     completion:@escaping (BandProfileResult)->Void) {
+        guard !profileBusy, supportsProfile, canInstallConnectIQ, let session, device==bandArchiveID,
+              connectedSince==link, let unit=UInt32(device), unit>0, String(unit)==device else {
+            completion(.unavailable); return
+        }
+        profileBusy=true
+        session.syncProfile(values,unitID:unit) { [weak self,weak session] result in
+            guard let self else{return}
+            self.profileBusy=false
+            completion(result)
+            guard result == .received else{return}
+            // Use the regular, read-only sync when the band has applied the settings.
+            Task { @MainActor [weak self,weak session] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, let session, self.session===session, self.connectedSince==link,
+                      self.bandArchiveID==device, self.canInstallConnectIQ else{return}
+                session.refreshAfterProfile()
+            }
+        }
+    }
+
     private typealias AlarmSend = (Data) async throws -> Data
     private func performBandAlarm(_ original: BandAlarm? = nil, confirmation: String? = nil,
                                   run: @escaping @MainActor (AlarmSend) async throws -> [BandAlarm]) {

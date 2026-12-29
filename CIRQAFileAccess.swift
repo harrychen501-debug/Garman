@@ -501,3 +501,19 @@ final class CIRQAFileAccess {
         else { fail("超时，已收 \(bytes.count) 字节") }
     }
 }
+
+extension CIRQAFileAccess {
+    /// Restrict transfer notifications to the item we just negotiated. Both
+    /// identifiers, when present, must match. A failure field of zero is still
+    /// a failure (TRANSPORT_FAILED), not a successful transfer.
+    static func transferResult(_ data:Data, uid:Data, token:UInt32)->Bool? {
+        guard let status=try? Fields(data).child(43).child(5) else{return nil}
+        let number=status.ints[2]
+        if let number,number != UInt64(token) {return nil}
+        if status.strings[1] != nil {
+            guard let uuid=try? status.child(1),let first=uuid.fixed[1],let last=uuid.fixed[2],
+                  first+last == uid else{return nil}
+        } else if number==nil {return nil}
+        return status.ints[3]==nil && (status.ints[4] ?? 0)==0 && (status.ints[6] ?? 0)==0
+    }
+}

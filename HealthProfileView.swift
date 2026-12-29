@@ -430,7 +430,7 @@ import SwiftUI
         subtle(key.blocked ? "本机记录正在更新。" : "连接手环后，这里会显示你的健康档案。")
           .frame(maxWidth:.infinity,maxHeight:.infinity)
       } else if page != .summary,let scope=key.key,key.ready {
-        ProfileControls(chat:chat,scope:scope,demo:model.preview,fromBand:snapshot?.data.band,page:$page,
+        ProfileControls(chat:chat,band:model.bluetooth,scope:scope,demo:model.preview,fromBand:snapshot?.data.band,page:$page,
                         pin:pin)
       } else if let snapshot, snapshot.request.matches(key) {
         contents(snapshot).onAppear {

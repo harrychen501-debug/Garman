@@ -572,11 +572,13 @@ struct YesterdayBoard: Sendable {
       let value = DayReview.number(series[55], decimals: precision)
       dailyRows.append((name, unit, precision, series))
       metricTitle(name, dailyIcons[i], 14, y + 4, i < 6 ? ink : 7)
-      help(name, 14, y, lineX - 18, pace)
+      let issue=i==7 && day.lastRejectedCalorie != nil
+      help(name, 14, y, lineX - 18, pace, note:issue ? "手环的静息消耗曾有误。把鼠标移到空白时段，可以查看当时的原读数。":nil)
       reading(value,unit,at:numberX,center:y+9,ink:ink)
       access.append(name + " " + value + unit)
       let bins = daily.plot(window: day.window, columns: lineW)
       if [6,7,8,10].contains(i) {
+        let rejected=issue ? day.rejectedCalories.plot(window:day.window,columns:lineW):[:]
         let changes = Self.counterRises(daily,window:day.window,columns:lineW)
         let peak = daily.bounds?.high ?? 0
         let suffix = unit=="min" ? "分钟":unit
@@ -584,7 +586,9 @@ struct YesterdayBoard: Sendable {
         for column in 0..<lineW {
           let key = "   " + name + "   "
           guard let p = bins[column] else {
-            titles.append(clock.string(from: instant(column)) + key + "缺测")
+            if let raw=rejected[column] {
+              titles.append(clock.string(from:raw.date)+"  原值"+DayReview.number(raw.value)+"kcal  静息消耗有误")
+            } else {titles.append(clock.string(from: instant(column)) + key + "缺测")}
             continue
           }
           let total = "累计" + DayReview.number(p.value) + suffix

@@ -110,6 +110,7 @@ final class GFDISession {
     private(set) var isSyncing = false
     private(set) var cloudIdentityMatches: Bool?
     private var cirqa: CIRQAFileAccess?
+    private var profileTransfer: BandProfileTransfer?
     private var lastMonitoringSnapshot = Date.distantPast
     var canTransferFiles: Bool {
         isReady && !authenticationUnsupported && (deviceInfo?.needsNativeMLR != true || transportMode == .multiLink) && cloudIdentityMatches != false
@@ -273,6 +274,12 @@ final class GFDISession {
         catch { status("无法读取本地上传队列：\(error.localizedDescription)") }
     }
 
+    func refreshAfterProfile() {
+        guard !isSyncing,!queuedSync,canTransferFiles,deviceInfo?.productNumber==5019 else{return}
+        lastMonitoringSnapshot = .distantPast
+        requestSync()
+    }
+
     func requestSync(includeArchivedActivities: Bool = false) {
         guard connectedToTransport else { status("请先连接手表；已保存的文件可继续上传"); return }
         guard !isSyncing else { return }
@@ -291,7 +298,11 @@ final class GFDISession {
         if transportMode == .multiLink {
             let bytes = Array(data)
             if bytes[0] == 0 { receiveControl(data); return }
-            if bytes[0] & 0x80 != 0 { cirqa?.receive(data); return }
+            if bytes[0] & 0x80 != 0 {
+                if let profileTransfer { profileTransfer.receive(data) }
+                else { cirqa?.receive(data) }
+                return
+            }
             guard let service = handles[bytes[0]] else { return }
             let payload = Data(bytes.dropFirst())
             if Self.realtimeServices.contains(service) {
@@ -332,6 +343,7 @@ final class GFDISession {
             let respondingClient = try reader.u64()
             let service = try reader.u16()
             guard respondingClient == clientID else { return }
+            if profileTransfer?.management(command,service,reader)==true { return }
             if cirqa?.control(command, service, reader) == true { return }
             if command == 1 {
                 let result = try reader.u8()
@@ -940,6 +952,7 @@ final class GFDISession {
 
     // Exposed internally for deterministic timeout tests; no actual sleeps are needed by tests.
     func tick(now: Date) {
+        profileTransfer?.tick(now)
         cirqa?.tick(now)
         guard connectedToTransport else { return }
         if let query = queuedWeatherQuery, weatherTask == nil, weatherFrames.isEmpty, pending[5011] == nil, pending[5012] == nil {
@@ -1206,6 +1219,12 @@ final class GFDISession {
             let fragment = try transfer.accept(message.payload)
             protobufPushTransfers[id] = transfer; protobufPushDeadlines[id] = Date().addingTimeInterval(25)
             if !transfer.complete { send(message.response(payload: fragment.ack)); return }
+            if profileTransfer?.notice(transfer.data)==true {
+                send(message.response(payload:fragment.ack))
+                let reply=GFDIConnectIQ.Proto.bytes(43,GFDIConnectIQ.Proto.bytes(21,Data()))
+                send(GFDIMessage(number:5044,payload:GFDIConnectIQTransfer.request(id:id,data:reply)))
+                return
+            }
             if cirqa?.notice(transfer.data,duplicate:fragment.duplicate) == true {
                 send(message.response(payload:fragment.ack))
                 return
@@ -1507,7 +1526,36 @@ final class GFDISession {
         }
     }
 
-    private func alarmChannelAvailable(unitID: UInt32) -> Bool {
+    /// Only the native CIRQA input verified on this model supports this edit.
+    /// The settings and regular file channels are mutually exclusive.
+    func syncProfile(_ settings: ProfileSettings, unitID: UInt32,
+                     completion: @escaping (BandProfileResult)->Void) {
+        guard alarmOperationID==nil, profileTransfer==nil, cirqa==nil, canBeginBandTransfer(unitID:unitID),
+              deviceInfo?.productNumber==5019, transportMode == .multiLink else {
+            completion(.unavailable)
+            return
+        }
+        isSyncing=true
+        let operation=BandProfileTransfer(client:clientID,limit:maximumWriteLength,
+            current:{ [weak self] in
+                guard let self else{return false}
+                return self.profileTransfer != nil && self.isSyncing && self.connectedToTransport &&
+                    self.canTransferFiles && self.deviceInfo?.unitID==unitID && self.deviceInfo?.productNumber==5019
+            },
+            send:{ [weak self] in self?.onSend?($0) },
+            query:{ [weak self] in self?.connectIQQuery($0,completion:$1) },
+            completion:{ [weak self] result in
+                guard let self,self.profileTransfer != nil else{return}
+                self.profileTransfer=nil
+                self.isSyncing=false
+                if self.ciqCompletion != nil {self.finishConnectIQ(.failure(CancellationError()))}
+                completion(result)
+            })
+        profileTransfer=operation
+        operation.start(settings,unit:unitID,product:5019,at:Date())
+    }
+
+    private func canBeginBandTransfer(unitID: UInt32) -> Bool {
         connectedToTransport && canTransferFiles && unitID != 0 && deviceInfo?.unitID == unitID
             && deviceInfo?.needsNativeMLR == true && identityDeadline == nil && !handshakeCompletionPending
             && !isSyncing && !queuedSync && !connectIQSettingsBusy && !connectIQInstallBusy
@@ -1515,7 +1563,7 @@ final class GFDISession {
     }
 
     func beginBandAlarmOperation(_ id: UUID, unitID: UInt32) -> Bool {
-        guard alarmOperationID == nil, alarmChannelAvailable(unitID: unitID) else { return false }
+        guard alarmOperationID == nil, canBeginBandTransfer(unitID: unitID) else { return false }
         alarmOperationID = id
         return true
     }
@@ -1536,7 +1584,7 @@ final class GFDISession {
     /// direct replies and notification-mode replies, including menu actions.
     func bandAlarmQuery(_ data: Data, operation id: UUID, unitID: UInt32) async throws -> Data {
         try Task.checkCancellation()
-        guard alarmOperationID == id, alarmChannelAvailable(unitID: unitID) else {
+        guard alarmOperationID == id, canBeginBandTransfer(unitID: unitID) else {
             throw Failure(message: "手环连接已变化，请重新读取闹钟")
         }
         let packet = try GFDIConnectIQ.Proto(data)
@@ -1555,7 +1603,7 @@ final class GFDISession {
             Task { @MainActor [weak self] in self?.endBandAlarmOperation(id) }
         }
         try Task.checkCancellation()
-        guard alarmOperationID == id, alarmChannelAvailable(unitID: unitID) else {
+        guard alarmOperationID == id, canBeginBandTransfer(unitID: unitID) else {
             throw Failure(message: "手环连接已变化，请重新读取闹钟")
         }
         return reply
@@ -1690,6 +1738,7 @@ final class GFDISession {
     }
 
     private func resetConnectIQ() {
+        profileTransfer?.cancel()
         invalidateAlarmSession()
         if connectIQSettingsBusy { finishSettings(.failure(GFDIConnectIQSettingsError.stale)) }
         settingsLastSnapshot = nil; protobufPushTransfers.removeAll(); protobufPushDeadlines.removeAll()

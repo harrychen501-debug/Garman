@@ -21,6 +21,10 @@ struct ProfileChoice:ButtonStyle {
 
 @MainActor struct ProfileControls:View {
   @ObservedObject var chat:ConversationModel
+  @ObservedObject var band:WatchBluetooth
+  @State private var pendingProfile:ProfileSettings?
+  @State private var pendingLink:Date?
+  @State private var profileMessage=""
   @ObservedObject var sources=ProfileSources.shared
   let scope:String
   let demo:Bool
@@ -98,13 +102,68 @@ struct ProfileChoice:ButtonStyle {
     }
     .font(PanelType.body).foregroundStyle(ChatInk.paper)
     .padding(.top,PanelSpace.group).padding(.horizontal,PanelSpace.edge).padding(.bottom,PanelSpace.edge)
-    .onAppear{chat.reloadFacts()}
+    .onAppear {
+      chat.reloadFacts()
+      if demo,CommandLine.arguments.contains("--profile-sync-showcase"){pendingProfile=profileValues}
+    }
+    .onChange(of:page){_,_ in pendingProfile=nil;pendingLink=nil;profileMessage=""}
+    .onChange(of:editing){_,_ in pendingProfile=nil;pendingLink=nil;profileMessage=""}
+    .onChange(of:profileValues){_,_ in pendingProfile=nil;pendingLink=nil;profileMessage=""}
+    .onChange(of:band.connectedSince){_,_ in pendingProfile=nil;pendingLink=nil;profileMessage=""}
+  }
+
+  // Only explicitly saved local fields. Never push an inferred value, an
+  // example profile or a field read from a different band.
+  private var profileValues:ProfileSettings? {
+    let saved=f.combined(nil,asOf:now,zone:zone)
+    guard let age=saved.age,let cm=saved.height,let kg=saved.weight else{return nil}
+    return ProfileSettings(years:age,cm:cm,kg:kg)
+  }
+  private func profileSummary(_ v: ProfileSettings)->String {
+    let mass=DayReview.number(Double(v.deciKg)/10,decimals:v.deciKg%10==0 ? 0:1)
+    return String(v.age)+"岁 · "+String(v.centimetres)+"cm · "+mass+"kg"
+  }
+  private func sendProfile(_ values: ProfileSettings) {
+    defer {pendingProfile=nil;pendingLink=nil}
+    guard !demo else{profileMessage="演示模式不会写入手环。";return}
+    guard chat.scope==scope,chat.reloadFacts(),profileValues==values,
+          let link=pendingLink,band.connectedSince==link else{
+      profileMessage="资料或连接已变化，请重新确认。";return
+    }
+    let owner=scope
+    band.syncProfile(values,device:scope,link:link) { result in
+      if owner==chat.scope {profileMessage=result.message}
+    }
   }
 
   // A value isn't written until the user presses Save. The menu is usable
   // entirely with the mouse, including 0.1 kg steps. No default measurements.
   @ViewBuilder private var basics:some View {
-    title("身体资料")
+    HStack {
+      title("身体资料")
+      Spacer()
+      if let values=profileValues,editing.isEmpty,(demo || band.supportsProfile) {
+        if band.profileBusy {
+          hint("正在同步")
+        } else if pendingProfile==nil {
+          choice("同步到手环",true) {
+            guard demo || (scope==band.bandArchiveID && band.canInstallConnectIQ && band.connectedSince != nil)
+              else {profileMessage=BandProfileResult.unavailable.message;return}
+            pendingProfile=values;pendingLink=band.connectedSince;profileMessage=""
+          }
+        }
+      }
+    }
+    if let values=pendingProfile,editing.isEmpty {
+      HStack(spacing:10) {
+        Text(profileSummary(values)).fixedSize(horizontal:false,vertical:true)
+        Spacer()
+        choice("取消"){pendingProfile=nil;pendingLink=nil}
+        choice("确认同步",true){sendProfile(values)}
+      }
+    } else if !profileMessage.isEmpty {
+      hint(profileMessage)
+    }
     numberRow("年龄",current.age.map{String($0)},unit:"岁",range:1...120)
     numberRow("身高",current.height.map{String($0)},unit:"cm",range:40...250)
     numberRow("体重",current.weight.map{DayReview.number($0,decimals:1)},unit:"kg",range:2...450)

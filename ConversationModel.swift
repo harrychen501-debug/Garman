@@ -63,12 +63,13 @@ struct QuickQuestions {
   }
   private var profileNow:Date {preview ? InstrumentDemo.time:Date()}
   private var profileZone:TimeZone {preview ? InstrumentDemo.zone:.current}
-  func reloadFacts() {
-    guard let store else{return}
+  @discardableResult func reloadFacts() -> Bool {
+    guard let store else{return false}
     do {
       let saved=try store.facts()
       if facts != saved {facts=saved}
-    }catch {message="档案没有读完整，请重新打开面板。"}
+      return true
+    }catch {message="档案没有读完整，请重新打开面板。";return false}
   }
   @discardableResult func editFacts(_ key:String,resetTopics:Bool=false,_ block:(inout ProfileFacts)throws->Void)->Bool {
     guard key==scope, let store,!busy else{return false}
@@ -621,3 +622,4 @@ enum ChatLanguage {
     return fixed
   }
 }
+

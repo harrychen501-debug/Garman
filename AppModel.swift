@@ -463,8 +463,16 @@ final class AppModel: ObservableObject {
         }.joined(separator: "; ")
         return readings.isEmpty ? "Garman" : "Garman · " + readings
     }
+    var invalidCalorieHint: String? {
+        guard !preview,let device=bluetooth.bandArchiveID,let kind=MetricKind(rawValue:"calories"),
+              let sample=metrics[kind],sample.origin == .watch,!isStale(kind),
+              let link=bluetooth.connectedSince,sample.timestamp>=link,
+              bandHistory.invalidCalorie(sample.value,at:sample.timestamp,for:device) else{return nil}
+        return "手环的静息消耗有误，原读数"+DayReview.number(sample.value)+"千卡。请在健康档案的基本资料里同步年龄、身高和体重。"
+    }
     func display(_ kind: MetricKind) -> String {
         guard let sample = metrics[kind], metricNotes[kind] == nil, kind.isOvernightHRV || !isStale(kind) else { return "—" }
+        if kind.rawValue=="calories",invalidCalorieHint != nil {return "—"}
         if kind == .hrvStatus { return GarminHRVStatus(rawValue: Int(sample.value))?.title ?? "—" }
         return sample.formatted
     }
@@ -481,6 +489,7 @@ final class AppModel: ObservableObject {
         if kind.isOvernightHRV, let sample = metrics[kind] {
             return L10n.format("夜间记录日期：{0}；最近同步：{1}", GarminHealthMetrics.calendarDate(sample.timestamp), hrvReport?.refreshedAt.formatted(.dateTime.month().day().hour().minute().locale(L10n.locale)) ?? "—")
         }
+        if kind.rawValue=="calories",let message=invalidCalorieHint {return message}
         if let note = metricNotes[kind] { return note }
         if let sample = metrics[kind] {
             let time = sample.timestamp.formatted(Date.FormatStyle(date: .omitted, time: .shortened).locale(L10n.locale))

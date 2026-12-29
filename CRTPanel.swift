@@ -159,6 +159,7 @@ private struct MetricHintBubble: View {
 }
 
 private struct LiveMetricHints: View {
+  let calorieHint:String?
   let screen:ScreenTimeline?
   @State private var inspection:(side:Int,column:Int)?
   let extra: [Int]
@@ -236,7 +237,8 @@ private struct LiveMetricHints: View {
       } else if active, let item = regions.first(where: { $0.id == selected }) {
         let anchor = CGRect(x: item.rect.minX, y: item.rect.minY,
                             width: item.rect.width, height: item.rect.height + item.chart)
-        MetricHintBubble(text: Instrument.metricExplanation(item.id), anchor: anchor, viewport: height,canvas:CGFloat(Instrument.homeWidth)*1.5)
+        let note=item.id=="消耗热量" ? calorieHint:nil
+        MetricHintBubble(text: note ?? Instrument.metricExplanation(item.id), anchor: anchor, viewport: height,canvas:CGFloat(Instrument.homeWidth)*1.5)
       }
     }
     .onChange(of: active) { _, visible in if !visible { selected = nil;inspection=nil } }
@@ -969,7 +971,7 @@ private struct ReviewSnapshot {
           .help(explanation(i)).accessibilityHidden(true)
           .offset(x: CGFloat(i < 3 ? Instrument.homeLeft : Instrument.homeRight)*1.5, y: CGFloat(126 - Instrument.headerHeight + (i % 3) * 78) * 1.5)
       }
-      LiveMetricHints(screen:screenUse,extra: extra, height: homeContentHeight, active: model.menuPresented && !yesterday)
+      LiveMetricHints(calorieHint:model.invalidCalorieHint, screen:screenUse,extra: extra, height: homeContentHeight, active: model.menuPresented && !yesterday)
     }.frame(width: dashboardWidth, height: homeContentHeight, alignment: .topLeading)
   }
 

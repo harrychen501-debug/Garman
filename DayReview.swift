@@ -167,6 +167,17 @@ struct DayReview: Sendable {
   init(window: ReviewWindow) { self.window = window }
   private(set) var tracks = [String: Track]()
   private(set) var last = [String: Reading]()
+  private(set) var rejectedCalories = Track()
+  private(set) var lastRejectedCalorie: Date?
+  mutating func rejectCalories(at date:Date, value:Double) {
+    guard window.contains(date),value.isFinite else{return}
+    let minute=Int(date.timeIntervalSince(window.start)/60)
+    let point=Reading(date:date,value:value,recovered:false)
+    if let old=rejectedCalories.points[minute],!point.supersedes(old){return}
+    rejectedCalories.points[minute]=point
+    lastRejectedCalorie=max(lastRejectedCalorie ?? date,date)
+    if let old=last["calories"],old.date<=date {last.removeValue(forKey:"calories")}
+  }
   private(set) var sleep = [Int: Reading]()
   private(set) var activities = [Date: Activity]()
   private var napRevisions = [Date: BandNap]()
@@ -227,6 +238,7 @@ struct DayReview: Sendable {
         if let old = tracks[id]?.points[minute], !point.supersedes(old) { return }
         tracks[id, default: Track()].points[minute] = point
       }
+      if id=="calories",let rejected=lastRejectedCalorie,date<rejected {return}
       if let old = last[id], old.date > date { return }
       last[id] = point
     }
@@ -293,5 +305,58 @@ struct DayReview: Sendable {
     if let t = item.timerSeconds { text += String(format: "  %d:%02d", t / 60, t % 60) }
     if let m = item.metres, m > 0 { text += "  " + Self.number(m / 1000, decimals: 2) + " km" }
     return text
+  }
+}
+
+/// CIRQA monitoring_info (FIT 103). A daily resting rate is metadata, never
+/// a sample, and is applied only to an actual counter received from that band.
+/// Keep the raw reading for inspection. No replacement calories are inferred.
+struct BandCalorieAudit: Sendable {
+  struct Reference: Sendable {
+    let start:Date
+    let midnight:Date
+    let daily:Int
+    let missingProfile:Bool
+
+    init?(timestamp:Int, local:Int?, rate:Int?, types:[Int], distances:[Int]) {
+      guard (0x10000000..<0xffffffff).contains(timestamp),
+            let local,(0x10000000..<0xffffffff).contains(local),abs(local-timestamp)<=14*3600,
+            let rate,(1...65534).contains(rate) else{return nil}
+      start=Date(timeIntervalSince1970:Double(timestamp)+631065600)
+      midnight=start.addingTimeInterval(-Double(local%86400))
+      daily=rate
+      // Observed CIRQA signature for the invalid uint8 height (0xff).
+      // 103.1 identifies walk/run. 103.3 is in 1/5000 m per two steps.
+      // Match both actual factors and the counter below. A large daily
+      // total or a high resting rate alone never invalidates a workout.
+      missingProfile = types.starts(with:[6,1]) && distances.starts(with:[11602,17403])
+    }
+    func matches(_ value:Double, at date:Date)->Bool {
+      let elapsed=date.timeIntervalSince(midnight)
+      guard missingProfile,date>=start,value>0,(0..<86400).contains(elapsed) else{return false}
+      return value==Double(daily*Int(elapsed/60)/1440)
+    }
+  }
+  private var records=[Reference]()
+  mutating func include(_ batch:[Reference], through date:Date) {
+    for item in batch where item.start<=date {
+      if let last=records.last,last.start>=item.start {
+        let index=upperBound(item.start)
+        if index>0,records[index-1].start==item.start {records[index-1]=item}
+        else {records.insert(item,at:index)}
+      } else {records.append(item)}
+    }
+  }
+  private func upperBound(_ date:Date)->Int {
+    var i=0,j=records.count
+    while i<j {
+      let m=i+(j-i)/2
+      if records[m].start<=date {i=m+1} else {j=m}
+    }
+    return i
+  }
+  func invalid(_ value:Double, at date:Date)->Bool {
+    let i=upperBound(date)
+    return i>0 && records[i-1].matches(value,at:date)
   }
 }

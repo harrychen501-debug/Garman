@@ -1,6 +1,6 @@
-# Garman 2.2.2
+# Garman 2.2.3
 
-[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.2.2/Garmean-macOS-arm64.zip) · [版本说明](RELEASE_NOTES.md) · Apple Silicon · macOS 14 及以上
+[下载 Mac 版](https://github.com/harrychen501-debug/Garmean/releases/download/v2.2.3/Garmean-macOS-arm64.zip) · [版本说明](RELEASE_NOTES.md) · Apple Silicon · macOS 14 及以上
 
 Garman 通过蓝牙直连 CIRQA 手环，在 Mac 菜单栏显示实时读数和历史趋势。首次安装时，解压后把 Garmean.app 拖到「应用程序」并允许蓝牙访问。已安装的正式版会在联网时检查更新，有新版时可在面板右上角确认安装。
 
@@ -9,6 +9,7 @@ Garman 通过蓝牙直连 CIRQA 手环，在 Mac 菜单栏显示实时读数和�
 演示图右上角的「静息」表示模拟安静休息时的读数。正式版不显示这个演示标签。睡眠页的「静息心率」是手环记录的指标。
 
 - 在人物以外横滑切换主页和历史。也可以按左方向键查看历史，按右方向键返回。悬停在指标名称上看说明，移到曲线上看时间和读数。
+- 在「健康档案 → 编辑档案 → 基本资料」保存年龄、身高和体重后，可以点「同步到手环」。核对并确认后才会发送。CIRQA 会用收到的资料重新计算热量。已核实有误的旧读数保存在 Mac，曲线和分析会跳过这些读数。
 - 已配对的 CIRQA 在连接后无回应时会自动重试。右上角会提示是否还在等待数据。
 - 在蓝牙面板读取手环闹钟，可修改单次闹钟。重复闹钟只读。
 - 主页中央的三维人物使用横向扫描线，脚下是「健康档案」。右上角的向上箭头把窗口收回菜单栏，手环保持连接。右键点菜单栏图标可退出。
@@ -31,7 +32,7 @@ Garman 通过蓝牙直连 CIRQA 手环，在 Mac 菜单栏显示实时读数和�
 
 ## 构建与复测
 
-[完整分层源码、测试与演示](Garmean-2.2.2-source.zip)。解压后进入 Garmean 目录，按 README.md 操作。正式包使用分层源码构建。根目录的扁平源码也可在装有 Xcode 的 Apple Silicon Mac 上运行 `bash build-release.sh`，默认使用本地临时签名。字体和许可见源码包内 Resources/Fusion。
+[完整分层源码、测试与演示](Garmean-2.2.3-source.zip)。解压后进入 Garmean 目录，按 README.md 操作。正式包使用分层源码构建。根目录的扁平源码也可在装有 Xcode 的 Apple Silicon Mac 上运行 `bash build-release.sh`，默认使用本地临时签名。字体和许可见源码包内 Resources/Fusion。
 
 ## 致谢
 
