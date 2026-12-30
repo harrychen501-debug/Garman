@@ -46,14 +46,14 @@ struct ReviewOpportunity:Sendable {
     用户没有提问。你是安静的日常观察者。只给一条新的、有用的发现，最多三句，160 字以内。没有新发现、只有读数、原因与影响都缺依据时只返回 SKIP。
     先看当时的活动、前后的变化、平时同一时间的表现。有走动先看负荷与停下后的恢复，需要猜时用“如果”。只有本人提到过的行为才能作为具体解释的线索，时间不明不要建立先后关系。喝咖啡、开会、熬夜均不得凭心率或压力直接认定。只有近一小时本人明确说刚喝过咖啡，才考虑用“如果”解释当时变化。
     压力只反映身体的负荷，不能据此写成心情紧张。用电脑、位置变化只作背景，有助于解释这次变化才提。不同信号无法对上时省略猜测。早间优先说昨夜恢复对今天的影响，晚间优先说今天可能影响今晚的一件事。
-    说清这次变化意味着什么。只有确实能区分两种可能、而且本人还没说过时，才在最后顺口问一句。不要请求授权或新增任务。不要罗列数字、复述提示、套用固定模板或输出任何标题。
+    说清这次变化意味着什么。活动确认由本机根据本人记录单独提问，这里不要再提问。不要请求授权或新增任务。不要罗列数字、复述提示、套用固定模板或输出任何标题。
     """
     let merged=PersonalAnalysis.make(archive,live:live,instructions:prompt,
         recall:.init(events:clear,profile:lines))
     let trigger=[routine,change?.evidence].compactMap{$0}.joined(separator:"\n")
     guard merged.hasEvidence || change != nil else{return nil}
     return AnalysisPacket(at:now,summary:"这次要看的变化\n"+trigger+"\n"+merged.summary,
-      instructions:prompt,hasEvidence:true,measured:merged.measured)
+      instructions:prompt+"\n告诉本人这次变化更像什么以及为什么。每个读数后紧接它对当下状态或下一步选择的意义。有关联的读数可以一起解释。只有读数、增减和时长时输出 SKIP。",hasEvidence:true,measured:merged.measured)
   }
   func answer(_ raw:String,for packet:AnalysisPacket)->String? {
     guard !raw.uppercased().contains("SKIP"),let message=DailyObservations.filter(raw),
@@ -77,6 +77,7 @@ struct ReviewOpportunity:Sendable {
 /// menu bar. No notifications, focus changes, external timers or login prompts.
 @MainActor final class BackgroundAnalysis {
   private var detector=SignalReview()
+  private var queued:SignalReview.Change?
   private var device:String?
   private var generation:UUID?
   private var link:Date?
@@ -99,7 +100,7 @@ struct ReviewOpportunity:Sendable {
     if let old,old.isRunning {old.terminate()}
   }
   func reset() {
-    stopRun();detector.clear();device=nil;generation=nil;link=nil;timezone=nil
+    stopRun();detector.clear();queued=nil;device=nil;generation=nil;link=nil;timezone=nil
     deadline = .distantPast;state("")
   }
   private func current(_ model:AppModel,_ key:String)->Bool {
@@ -133,14 +134,27 @@ struct ReviewOpportunity:Sendable {
     if let old=request,!old.allowed(f) {stopRun()}
     let measurements=Self.inputs(model,now,since)
     let event=detector.observe(measurements,now:now,connectedSince:since)
+    if f.autoResponses != true { queued=nil }
+    else if let event { queued=event }
+    if let event=queued,SignalReview.minute(now)-event.minute>2 {queued=nil}
     guard !running,now>=deadline,detector.hasRecent(now) else{return}
     var scheduled=f.dailyReview==true && detector.enoughForRoutine(now) ? SignalReview.routine(now:now,zone:zone):nil
     if let period=scheduled,try db.checkedReview(ProfileFacts.key(now,zone:zone)+"/"+period){scheduled=nil}
-    let change=f.autoResponses==true ? event:nil
+    let change=queued
+    guard change != nil || scheduled != nil else{return}
+    if try db.pendingActivity(at:now) != nil {queued=nil;return}
+    // Keep routine analysis separate from a just-detected activity.
+    if change != nil { scheduled=nil }
     let next=ReviewOpportunity(now:now,zone:zone,change:change,routine:scheduled,travel:f.usesPlaces==true ? travel:nil)
     guard next.allowed(f) else{return}
-    guard let cli=GarmeanAnalysis.automaticExecutable else{state("本机没有可用的 Codex。");return}
-    let guide=try AnalysisPacket.loadInstructions()
+    queued=nil
+    let activity=change.flatMap{ActivityTrace.forPrompt($0,now:now,zone:zone,facts:f,travel:next.travel)}
+    guard let cli=GarmeanAnalysis.automaticExecutable,let guide=try? AnalysisPacket.loadInstructions() else{
+      if activity != nil,try db.reserveReview(next.tokens,at:now) {
+        try finish(next,db:db,activity:activity,text:nil,received:false)
+      } else {state("本机没有可用的 Codex。")}
+      return
+    }
     let root=AppPaths.root,id=UUID()
     token=id;request=next
     let hrv=model.liveVariability(at:now)
@@ -171,16 +185,38 @@ struct ReviewOpportunity:Sendable {
       self.reader=nil
       guard let model,self.current(model,key),next.now.addingTimeInterval(180)>Date() else{self.stopRun();return}
       do {
-        guard let packet=try result.get(),try db.isRecallEnabled() else{self.stopRun();return}
+        guard try db.isRecallEnabled() else{self.stopRun();return}
         let latest=try db.facts()
         guard next.allowed(latest),latest.mac==f.mac,latest.usesPlaces==f.usesPlaces,
           try db.reserveReview(next.tokens,at:next.now) else{self.stopRun();return}
-        try self.send(packet,cli:cli,model:model,device:key,db:db,id:id,next:next)
+        do {
+          guard let packet=try result.get() else {
+            self.stopRun()
+            try self.finish(next,db:db,activity:activity,text:nil,received:false)
+            return
+          }
+          try self.send(packet,cli:cli,model:model,device:key,db:db,id:id,next:next,activity:activity)
+        } catch {
+          self.stopRun()
+          try self.finish(next,db:db,activity:activity,text:nil,received:false)
+        }
       } catch {self.stopRun();self.deadline=Date().addingTimeInterval(180);self.state("检查没有完成，请检查 Codex 登录和网络。")}
     }
   }
+  // Personal activity labels stay out of the model request. Only here,
+  // after a response or a local fallback, can the two results be combined.
+  private func finish(_ next:ReviewOpportunity,db:ConversationStore,activity:ActivityTrace?,
+                      text:String?,received:Bool)throws {
+    let facts=try db.facts()
+    guard try db.isRecallEnabled(),next.allowed(facts) else{state("");return}
+    let message=text.flatMap { (!facts.prompts || next.change != nil) && ($0.contains("？") || $0.contains("?")) ? nil:$0 }
+    let added=try db.concludeReview(next.tokens,at:next.now,title:next.title,answer:message,
+                                    activity:activity,posted:Date())
+    let stamp=next.now.formatted(.dateTime.hour(.twoDigits(amPM:.omitted)).minute(.twoDigits).locale(Locale(identifier:"en_GB")))
+    state(stamp+(added ? " 已写进对话。":received ? " 已检查，没有需要补充的内容。":" 未收到回复，请检查 Codex 登录或网络。"),changed:added)
+  }
   private func send(_ packet:AnalysisPacket,cli:URL,model:AppModel,device key:String,
-                    db:ConversationStore,id:UUID,next:ReviewOpportunity)throws {
+                    db:ConversationStore,id:UUID,next:ReviewOpportunity,activity:ActivityTrace?)throws {
     let work=try CodexSummaryJob(executable:cli,packet:packet)
     let output=work.answer
     work.process.terminationHandler={ [weak self,weak model] finished in
@@ -192,9 +228,7 @@ struct ReviewOpportunity:Sendable {
         do {
           guard try db.isRecallEnabled(),next.allowed(try db.facts()) else{self.state("");return}
           let text=raw.flatMap{next.answer($0,for:packet)}
-          let added=try db.concludeReview(next.tokens,at:next.now,title:next.title,answer:text)
-          let stamp=next.now.formatted(.dateTime.hour(.twoDigits(amPM:.omitted)).minute(.twoDigits).locale(Locale(identifier:"en_GB")))
-          self.state(stamp+(added ? " 已写进对话。":raw==nil ? " 未收到回复，请检查 Codex 登录或网络。":" 已检查，没有需要补充的内容。"),changed:added)
+          try self.finish(next,db:db,activity:activity,text:text,received:raw != nil)
         } catch {self.state("这次结果没有保存。")}
       }
     }
@@ -202,7 +236,10 @@ struct ReviewOpportunity:Sendable {
     timer=Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds:180_000_000_000)
       guard let self,!Task.isCancelled,self.token==id else{return}
-      self.stopRun();self.state("这次检查超时。")
+      self.stopRun()
+      guard self.current(model,key) else{return}
+      do {try self.finish(next,db:db,activity:activity,text:nil,received:false)}
+      catch {self.state("这次检查超时。")}
     }
   }
 }

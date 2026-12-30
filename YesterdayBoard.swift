@@ -399,6 +399,7 @@ struct YesterdayBoard: Sendable {
     }
     func formatted(_ name: String, _ value: Double?, _ digits: Int) -> String {
       guard let value else { return "--" }
+      if (name == "运动时长" || name == "小睡时间") && value > 0 && value < 1 { return "<1" }
       switch name {
       case "睡眠需求", "快速眼动", "深睡时长": return String(format: "%d:%02d", Int(value) / 60, Int(value) % 60)
       case "HRV状态": return DayReview.hrvStatus(value) ?? "--"
@@ -424,11 +425,16 @@ struct YesterdayBoard: Sendable {
       width: Int, height: Int = 19, wake:Bool
     ) {
       let axis=wake ? wakeLabels:labels
-      let valid = values.compactMap { $0 }
-      guard let lo = valid.min(), let hi = valid.max() else { return }
+      // Empty event totals have a readable value but no activity to plot.
+      // Keep those days out of the scale and of the last-point highlight.
+      let hideZero = ["小睡时间", "运动时长", "剧烈运动"].contains(name)
+      let plotted = values.map { hideZero && $0 == 0 ? nil : $0 }
+      let valid = plotted.compactMap { $0 }
+      guard values.contains(where: { $0 != nil }) else { return }
+      let lo = valid.min() ?? 0, hi = valid.max() ?? 0
       let spread = max(hi - lo, decimals == 2 ? 0.2 : decimals == 1 ? 0.5 : 1)
       let mid = (lo + hi) / 2
-      let last = values.lastIndex(where: { $0 != nil && (name != "剧烈运动" || ($0 ?? 0) > 0) })
+      let last = plotted.lastIndex(where: { $0 != nil })
       let detail: String
       switch name {
       case "睡眠电量": detail = "睡眠电量变化"
@@ -438,9 +444,11 @@ struct YesterdayBoard: Sendable {
       var tooltip = [String]()
       for (i, p) in values.enumerated() {
         if let p {
-          let col = x + Int((Double(i) * Double(width - 1) / 55).rounded())
-          let row = y + height / 2 - Int(((p - mid) * Double(height - 7) / spread).rounded())
-          if name != "剧烈运动" || p > 0 { grid.dot(col, row, last == i ? 9 : color) }
+          if plotted[i] != nil {
+            let col = x + Int((Double(i) * Double(width - 1) / 55).rounded())
+            let row = y + height / 2 - Int(((p - mid) * Double(height - 7) / spread).rounded())
+            grid.dot(col, row, last == i ? 9 : color)
+          }
           var reading = withUnit(formatted(name, p, decimals), unit)
           let levels: (start: Double, end: Double)?
           switch name {
@@ -474,20 +482,30 @@ struct YesterdayBoard: Sendable {
       let stop = Int(ceil(end.timeIntervalSince(day.window.start) * Double(lineW) / spanSeconds))
       return left..<min(lineW, max(left + 1, stop))
     }
+    // The counts refer to events in the local record. Do not fill dates
+    // before monitoring began, advice-only dates, or unreadable archives.
+    func emptyEventMinutes(_ day: DayReview) -> Double? {
+      guard archive.failedFiles == 0, !archive.invalidRows else { return nil }
+      return day.hasEventCoverage ? 0 : nil
+    }
     func napMinutes(_ day: DayReview) -> Double? {
       let naps = day.naps
-      guard !naps.isEmpty,
-        !zip(naps, naps.dropFirst()).contains(where: { ($0.end ?? $0.start) > $1.start })
+      if naps.isEmpty { return emptyEventMinutes(day) }
+      guard !zip(naps, naps.dropFirst()).contains(where: { ($0.end ?? $0.start) > $1.start })
       else { return nil }
-      return Double(naps.compactMap(\.duration).reduce(0, +))
+      let seconds = naps.reduce(0.0) { $0 + ($1.end?.timeIntervalSince($1.start) ?? 0) }
+      return seconds < 60 ? seconds / 60 : floor(seconds / 60)
     }
     func minutes(_ day: DayReview) -> Double? {
-      RecoveryContext.activityMinutes(day, cutoff: day.window.end).map(Double.init)
+      if day.activities.isEmpty { return emptyEventMinutes(day) }
+      guard let total = RecoveryContext.activityMinutes(day, cutoff: day.window.end) else { return nil }
+      if total == 0 { return Double(day.activities.values.compactMap(\.timerSeconds).reduce(0,+)) / 60 }
+      return Double(total)
     }
     let totals = days.map(minutes)
     let events = day.activities.values.sorted { $0.start < $1.start }
     let count = events.isEmpty ? "" : String(events.count) + "次"
-    let elapsed = DayReview.number(totals.last!)
+    let elapsed = formatted("运动时长", totals[55], 0)
     let profile = FitnessHistory(archive)
     func source(_ kind: FitnessTrend.Kind) -> [Double?] {
       if kind == .age { return profile.age()?.values ?? Array(repeating: nil, count: 56) }
@@ -660,13 +678,8 @@ struct YesterdayBoard: Sendable {
     }
     var dailyRows = [Detail]()
     for (j, i) in ids.enumerated() {
-      // FIT 55.34 is separate from the weighted service-10 counter.
-      // Its last observation is not a sum of the day's messages. Keep
-      // one source across the entire chart, including days with gaps.
-      let useMonitor =
-        i == 8 && day.last[Instrument.ids[8]] == nil
-        && (!day.track("vigorousMinutes").points.isEmpty
-          || !days.contains { $0.last[Instrument.ids[8]] != nil })
+      // Select one dedicated source per day. Never add FIT and live counters.
+      let useMonitor = i == 8 && day.last[Instrument.ids[8]] == nil
       let id = useMonitor ? "vigorousMinutes" : Instrument.ids[i]
       let name = Instrument.labels[i]
       let unit = i == 6 ? "步" : Instrument.units[i]
@@ -678,7 +691,12 @@ struct YesterdayBoard: Sendable {
       let precision = i == 1 ? 1 : 0
       let daily = day.track(id)
       let series = days.map { d -> Double? in
-        if useMonitor { return d.track(id).points.values.max { $0.date < $1.date }?.value }
+        if i == 8 {
+          let dedicated = d.last[Instrument.ids[8]]?.value
+            ?? d.track("vigorousMinutes").points.values.max { $0.date < $1.date }?.value
+          let combined = d.track("intensityMinutes").bounds?.high
+          return Instrument.vigorousMinutes(separate: dedicated, combined: combined)
+        }
         return i < 6 ? d.track(id).mean : d.last[id]?.value
       }
       let value = DayReview.number(series[55], decimals: precision)
@@ -698,7 +716,9 @@ struct YesterdayBoard: Sendable {
         for column in 0..<lineW {
           let key = "   " + name + "   "
           guard let p = bins[column] else {
-            if let raw=rejected[column] {
+            if i == 8 && series[55] == 0 && daily.points.isEmpty {
+              titles.append(clock.string(from: instant(column)) + key + "当天累计0分钟")
+            } else if let raw=rejected[column] {
               titles.append(clock.string(from:raw.date)+"  原值"+DayReview.number(raw.value)+"kcal  静息消耗有误")
             } else {titles.append(clock.string(from: instant(column)) + key + "缺测")}
             continue
@@ -756,11 +776,12 @@ struct YesterdayBoard: Sendable {
       }
     }
     access.append("运动时长 " + elapsed + "min" + (count.isEmpty ? "":"  "+count))
-    var timeTexts = (0..<lineW).map { clock.string(from: instant($0)) + "   无运动记录" }
+    let emptyLabel = events.isEmpty && totals.last! == nil ? "缺测" : "无运动记录"
+    var timeTexts = (0..<lineW).map { clock.string(from: instant($0)) + "   " + emptyLabel }
     let timed=events.compactMap(\.timerSeconds).reduce(0,+)
     var accumulated=0
     for event in events {
-      let duration = event.timerSeconds.map { String($0 / 60) + "min" } ?? ""
+      let duration = event.timerSeconds.map { $0 < 60 ? String($0)+"秒" : String($0 / 60)+"min" } ?? ""
       let title = clock.string(from:event.start)+"–"+clock.string(from:event.end)+"   "+event.name+"   "+duration
       access.append(title)
       let columns=slots(event.start,event.end)

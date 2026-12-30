@@ -535,7 +535,7 @@ struct ProfileChoice:ButtonStyle {
     switchRow("对话记忆",chat.memory,"开启后从你明确说过的事整理习惯。关闭会同时暂停主动分析，原对话仍保留。"){
       if !chat.busy {chat.toggleMemory()}
     }
-    switchRow("主动问我",f.prompts,"主页一次问一件事，每天最多两次。可以说「跳过」，暂停记忆时不提问。"){
+    switchRow("主动问我",f.prompts,"心率或压力持续升高时，在对话里问你刚才在做什么。只记你确认的活动，以后遇到相似变化会参考。可以说「跳过」。"){
       _=edit{$0.prompts.toggle()}
     }
     line

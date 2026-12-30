@@ -1,10 +1,30 @@
 import Foundation
 
+enum BandAlarmRepeat: String, CaseIterable, Identifiable, Sendable {
+  case once = "Once", daily = "Daily", weekday = "Weekday"
+  var id: String { rawValue }
+  var label: String {
+    switch self {
+    case .once: return "单次"
+    case .daily: return "每天"
+    case .weekday: return "工作日"
+    }
+  }
+  var rowID: UInt32 {
+    switch self {
+    case .once: return 0
+    case .daily: return 1
+    case .weekday: return 2
+    }
+  }
+}
+
 struct BandAlarm: Identifiable, Equatable, Sendable {
   let id: UInt32
   let minutes: Int
   let smart: Bool
   let enabled: Bool
+  let schedule: BandAlarmRepeat?
   let repeatLabel: String
   let editable: Bool
   fileprivate let caption: String
@@ -124,10 +144,11 @@ struct BandAlarm: Identifiable, Equatable, Sendable {
         let toggle = try sub(row(values, 4, id), 3)
         guard let flag = try toggle.number(1), flag < 2 else { throw Failure.changed }
         let frequency = try label(toggle, 2)
+        let schedule = BandAlarmRepeat(rawValue: frequency)
         let item = BandAlarm(
           id: id, minutes: try minutes(text), smart: smart, enabled: flag == 1,
-          repeatLabel: frequency == "Once" ? "单次" : frequency,
-          editable: answer.edit == 203 && frequency == "Once", caption: text)
+          schedule: schedule, repeatLabel: schedule?.label ?? frequency,
+          editable: answer.edit == 203 && schedule != nil, caption: text)
         answer.alarms.append(item)
       }
       if (type == 4 && text == "Add Alarm") || (empty && (try? label(sub(r, 15), 2)) == "Add Alarm")
@@ -156,14 +177,67 @@ struct BandAlarm: Identifiable, Equatable, Sendable {
     let nav = try sub(selected, 9)
     try check(try selected.number(5) == 34 && nav.number(1) == 0)
     let detail = try nav.requiredUInt32(2)
-    try check(detail > 0 && detail < 65536 && detail != list && detail != id)
+    // RTS packs the selected slot in the upper word. Slot 10 opens
+    // Add Alarm. Never visit it while changing an existing alarm.
+    try check(detail & 0xffff == 5 && detail >> 16 < 10)
+    try check(try menu.blobs(5).map { try P($0) }.filter {
+      try $0.number(2) == 20 && sub($0, 9).number(2) == UInt64(detail)
+    }.count == 1)
     return (id, try selected.requiredUInt32(1), detail)
   }
-  private static func verify(_ page: P, minutes: Int, smart: Bool) throws {
+  private static func schedule(_ state: P) throws -> BandAlarmRepeat {
+    let value = try label(sub(row(state, 4, 3), 4), 1)
+    guard let result = BandAlarmRepeat(rawValue: value) else { throw Failure.changed }
+    return result
+  }
+
+  private static func occupiedSlots(_ snapshot: Snapshot, _ send: Send) async throws -> Set<UInt32> {
+    if snapshot.alarms.isEmpty { return [] }
+    guard snapshot.edit == 203 else { throw Failure.changed }
+    let menu = try await page(203, send)
+    try check(try label(menu, 4) == "Edit Alarm")
+    let targets = try menu.blobs(5).map { try P($0) }.filter { try $0.number(2) == 20 }
+    try check(targets.count == snapshot.alarms.count)
+    var occupied = Set<UInt32>()
+    for item in targets {
+      let link = try sub(item, 9)
+      let detail = try link.requiredUInt32(2)
+      try check(try link.number(1) == 0 && detail & 0xffff == 5 && detail >> 16 < 10)
+      try check(occupied.insert(detail >> 16).inserted)
+    }
+    return occupied
+  }
+
+  private static func select(_ frequency: BandAlarmRepeat, editor: P, id: UInt32,
+                             occupied: Set<UInt32>, _ send: Send)
+    async throws
+  {
+    let control = try row(editor, 5, 3)
+    let nav = try sub(control, 9)
+    try check(try control.number(2) == 5 && label(control) == "Repeat" && nav.number(1) == 9)
+    let dest = try nav.requiredUInt32(2)
+    // Add uses a sentinel editor, but its Repeat link points to the
+    // newly allocated slot. Validate it against the pre-add edit list.
+    try check(dest & 0xffff == 7 && dest >> 16 < 10)
+    if id == 655365 { try check(!occupied.contains(dest >> 16)) }
+    else { try check(dest == id + 2) }
+    let options = try await page(dest, send)
+    let values = try await page(dest, send, state: true)
+    try check(try label(options, 4) == "Repeat" && options.requiredUInt32(2) == values.requiredUInt32(2))
+    let choice = try row(options, 5, frequency.rowID)
+    let value = try row(values, 4, frequency.rowID)
+    try check(try choice.number(2) == 7 && label(choice) == frequency.rawValue
+      && choice.blob(10) == Data() && choice.blob(9) == nil && value.blob(9) == Data())
+    // This row is a momentary action. The empty field in its *state* is
+    // not a writable value. Confirm with the enclosing editor before Save.
+    try await change(dest, frequency.rowID, Data(), send)
+  }
+
+  private static func verify(_ page: P, minutes: Int, smart: Bool, frequency: BandAlarmRepeat) throws {
     let clock = try sub(sub(row(page, 4, 2), 4), 4)
     try check(try clock.number(1) == UInt64(minutes * 60))
     try check(try sub(row(page, 4, 0), 3).number(1) == (smart ? 1 : 0))
-    try check(try label(sub(row(page, 4, 3), 4), 1) == "Once")
+    try check(try schedule(page) == frequency)
   }
   private static func checkOthers(
     _ before: [BandAlarm], _ original: BandAlarm?, _ after: [BandAlarm]
@@ -175,17 +249,20 @@ struct BandAlarm: Identifiable, Equatable, Sendable {
     }
     return rest
   }
-  static func save(_ original: BandAlarm?, minutes: Int, smart: Bool, send: Send) async throws
+  static func save(_ original: BandAlarm?, minutes: Int, smart: Bool,
+                   schedule requested: BandAlarmRepeat? = nil, send: Send) async throws
     -> [BandAlarm]
   {
     try check((0..<1440).contains(minutes))
     let before = try await snapshot(send)
     try check(!before.alarms.contains { $0 != original && $0.minutes == minutes })
     let id: UInt32
+    var occupied = Set<UInt32>()
     if let original {
       id = try await editLink(original, before, send).detail
     } else {
       guard let dest = before.add else { throw Failure.changed }
+      occupied = try await occupiedSlots(before, send)
       id = dest
     }
     let editor = try await page(id, send)
@@ -201,24 +278,35 @@ struct BandAlarm: Identifiable, Equatable, Sendable {
     try check(try saveMenu.blob(5) == nil && saveMenu.number(6) != 1 && saveMenu.blob(9) == nil)
     let saveID = try saveMenu.requiredUInt32(4)
     var state = try await page(id, send, state: true)
-    if let original { try verify(state, minutes: original.minutes, smart: original.smart) }
-    try check(try label(sub(row(state, 4, 3), 4), 1) == "Once")
+    let oldFrequency = try schedule(state)
+    let target = requested ?? original?.schedule ?? .once
+    if let original {
+      try check(original.schedule == oldFrequency)
+      try verify(state, minutes: original.minutes, smart: original.smart, frequency: oldFrequency)
+    }
     let oldSmart = try sub(row(state, 4, 0), 3).requiredUInt32(1)
     try check(oldSmart <= 1)
-    try await change(id, 2, b(6, n(1, UInt64(minutes * 60))), send)
-    state = try await page(id, send, state: true)
-    try verify(state, minutes: minutes, smart: oldSmart == 1)
+    if original?.minutes != minutes {
+      try await change(id, 2, b(6, n(1, UInt64(minutes * 60))), send)
+      state = try await page(id, send, state: true)
+      try verify(state, minutes: minutes, smart: oldSmart == 1, frequency: oldFrequency)
+    }
     if smart != (oldSmart == 1) {
       try await change(id, 0, b(3, n(1, smart ? 1 : 0)), send)
       state = try await page(id, send, state: true)
-      try verify(state, minutes: minutes, smart: smart)
+      try verify(state, minutes: minutes, smart: smart, frequency: oldFrequency)
     }
+    if oldFrequency != target {
+      try await select(target, editor: editor, id: id, occupied: occupied, send)
+      state = try await page(id, send, state: true)
+    }
+    try verify(state, minutes: minutes, smart: smart, frequency: target)
     _ = try await call(10, id, n(2, UInt64(saveID)), send)
     let after = try await read(send: send)
     let rest = try checkOthers(before.alarms, original, after)
     try check(
       rest.count == 1 && rest[0].minutes == minutes && rest[0].smart == smart
-        && rest[0].enabled == (original?.enabled ?? true) && rest[0].repeatLabel == "单次")
+        && rest[0].enabled == (original?.enabled ?? true) && rest[0].schedule == target)
     return after
   }
   static func setEnabled(_ original: BandAlarm, enabled: Bool, send: Send) async throws

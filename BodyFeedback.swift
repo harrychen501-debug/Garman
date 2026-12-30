@@ -7,16 +7,24 @@ struct BodyFeedback: Equatable, Sendable {
   let beat: Int
   let lungs: Int
   let foot: Int
+  let hands: Int
+  let sway: Double
   let luminance: Int
 
   init(
     seconds: Double, heart: Double?, respiration: Double?, energy: Double?, stepAge: Double?,
-    reduceMotion: Bool = false
+    reduceMotion: Bool = false, handActivity: Double = 0
   ) {
     func cycle(_ rate: Double) -> Double {
       let t = seconds * rate / 60
       return t - floor(t)
     }
+    let amount = reduceMotion || !handActivity.isFinite ? 0 : max(0,min(1,handActivity))
+    hands = Int((amount*4).rounded())
+    let walking = stepAge.map { age in
+      age >= 0 && age < 1.6 ? sin(.pi * age / 1.6) : 0
+    } ?? 0
+    sway = reduceMotion ? 0 : 0.8 * max(walking,amount) * sin(seconds*2.55)
     if let bpm = heart, (1...254).contains(bpm) {
       let phase = cycle(bpm)
       beat = reduceMotion ? 1 : phase < 0.13 ? 3 : phase < 0.32 ? 2 : 1
@@ -56,6 +64,9 @@ struct BodyFeedback: Equatable, Sendable {
     case 3 where beat > 0: return beat >= 2 ? 8 : 12
     case 4 where beat >= 2: return beat == 3 ? 8 : 12
     case 5 where foot > 0: return UInt8(foot)
+    case 6 where hands > 0:
+      if hands == 4 && base >= 4 { return 11 }
+      return UInt8(min(6,base+hands))
     default: break
     }
     // A small change to surface illumination only, without a health score.
@@ -64,29 +75,61 @@ struct BodyFeedback: Equatable, Sendable {
   }
 }
 
-/// Only an actual increase on the same recent live stream may flash the feet.
-/// Reconnecting, changing bands, or crossing midnight starts a new baseline.
-struct StepFeedback {
+/// Visual feedback only. A wrist-worn counter can increase during repeated
+/// hand movements. It is not a raw accelerometer or a gesture identifier.
+/// Keep the device's totals intact, even when the animation is ambiguous.
+struct StepFeedback: Sendable {
   private var previous: (value: Double, date: Date, device: String)?
+  private var fastPair: (delta: Double, gap: Double)?
   private(set) var flashedAt: Date?
+  private(set) var handAt: Date?
+  private(set) var link: Date?
+
+  func belongs(to device: String?, since: Date?) -> Bool {
+    guard let device, let since else { return false }
+    return previous?.device == device && link == since
+  }
+
   mutating func observe(
-    _ value: Double?, date: Date, device: String, now: Date, calendar: Calendar = .current
+    _ value: Double?, date: Date, device: String, now: Date,
+    calendar: Calendar = .current, connectedSince: Date? = nil
   ) {
-    guard let value, value.isFinite, value >= 0, !device.isEmpty,
-      (0...3).contains(now.timeIntervalSince(date))
-    else {
-      previous = nil
-      flashedAt = nil
+    if link != connectedSince { self = Self(); link = connectedSince }
+    guard let value, value.isFinite, (0...200_000).contains(value), value.rounded() == value,
+          !device.isEmpty, connectedSince.map({date >= $0}) ?? true,
+          (0...3).contains(now.timeIntervalSince(date)) else { self = Self(); return }
+    if let old = previous, old.device == device, old.date == date, old.value == value { return }
+    defer { previous = (value, date, device) }
+    flashedAt = nil
+    guard let old=previous, old.device==device,
+          calendar.isDate(old.date,inSameDayAs:date), date>old.date, value>=old.value else {
+      fastPair=nil; handAt=nil; return
+    }
+    let gap=date.timeIntervalSince(old.date), delta=value-old.value
+    guard delta>0 else { fastPair=nil; return }
+    // On CIRQA, short rapid oscillations can arrive as repeated bursts of
+    // 7–8 increments roughly two seconds apart. Ignore a lone batched jump.
+    if (1.2...3.4).contains(gap), (6...10).contains(delta) {
+      if let pair=fastPair, pair.delta+delta >= 13, (pair.delta+delta)/(pair.gap+gap) >= 3.0 {
+        handAt=date
+      }
+      fastPair=(delta,gap)
       return
     }
-    if let old = previous, old.device == device, old.date == date, old.value == value { return }
-    if let old = previous, old.device == device, calendar.isDate(old.date, inSameDayAs: date),
-      date > old.date, date.timeIntervalSince(old.date) <= 60, value > old.value
-    {
-      flashedAt = date
-    } else {
-      flashedAt = nil
-    }
-    previous = (value, date, device)
+    fastPair=nil
+    // One small delayed fragment sometimes follows a wrist burst. Consume
+    // that tail once without flashing a foot. A walking pace takes effect
+    // immediately and subsequent increments always get their own decision.
+    let delayedTail=handAt.map { date.timeIntervalSince($0)<=8 && delta<=3 && gap>=4 } ?? false
+    handAt=nil
+    if !delayedTail, gap<=60, delta<=max(12,4*gap) { flashedAt=date }
+  }
+
+  static func intensity(at now:Date, last:Date?) -> Double {
+    guard let last else {return 0}
+    let age=now.timeIntervalSince(last)
+    guard age>=0 && age<4.3 else {return 0}
+    let value=min(1,(4.3-age)/1.2)
+    return value*value*(3-2*value)
   }
 }

@@ -107,6 +107,7 @@ final class ConversationStore {
       try execute("CREATE TRIGGER IF NOT EXISTS forgetChanged AFTER UPDATE OF user,excluded ON turns WHEN new.excluded=1 OR new.user IS NOT old.user BEGIN "+watermark+" END")
       // Time-only corrections also change the meaning of relative dates.
       try execute("CREATE TRIGGER IF NOT EXISTS forgetRescheduled AFTER UPDATE OF occurred,kind ON turns WHEN new.occurred IS NOT old.occurred OR new.kind IS NOT old.kind BEGIN "+watermark+" END")
+      try createActivityTables()
       if version == 0 { try execute("PRAGMA user_version = 1") }
     } catch {
       sqlite3_close(db); db = nil; throw error
@@ -170,8 +171,10 @@ final class ConversationStore {
   @discardableResult func updateFacts(resetTopics:Bool=false,_ transform:(inout ProfileFacts)throws->Void)throws->ProfileFacts {
     try execute("BEGIN IMMEDIATE")
     do {
-      var value=try facts()
+      let prior=try facts()
+      var value=prior
       try transform(&value)
+      try purgeActivitySources(previous:prior,current:value,reset:resetTopics)
       if !value.prompts || resetTopics {try dismissInquiry()}
       if resetTopics {try execute("DELETE FROM local_topics")}
       let data=try JSONEncoder().encode(value)
@@ -187,7 +190,7 @@ final class ConversationStore {
     try integer("SELECT COUNT(*) FROM options WHERE name='recall' AND value=0") == 0
   }
   func setRecall(_ value:Bool) throws {
-    if !value {try dismissInquiry();try execute("UPDATE auto_checks SET done=1 WHERE done=0")}
+    if !value {try dismissInquiry();try execute("DELETE FROM activity_questions");try execute("UPDATE auto_checks SET done=1 WHERE done=0")}
     try execute("INSERT OR REPLACE INTO options(name,value) VALUES('recall',?)",[.number(value ? 1:0)])
   }
   func dismissInquiry() throws {try execute("DELETE FROM pending_inquiry")}
@@ -208,7 +211,7 @@ final class ConversationStore {
   @discardableResult func presentInquiry(_ question:DailyInquiry,at stamp:Date,after last:Int64?)throws->Bool {
     var shown=false
     try updateFacts {facts in
-      guard facts.prompts,!facts.surveys.contains(question.id),try isRecallEnabled(),
+      guard facts.prompts,!facts.surveys.contains(question.id),try isRecallEnabled(),try pendingActivity(at:stamp)==nil,
         try page(limit:1).last?.id==last else{return}
       let id=try append(question.text,kind:.observation,created:stamp)
       let json=String(decoding:try JSONEncoder().encode(question),as:UTF8.self)
@@ -348,13 +351,39 @@ final class ConversationStore {
     } catch {try? execute("ROLLBACK");throw error}
   }
   // A single atomic commit. Never leave a half-written unsolicited question.
-  @discardableResult func concludeReview(_ tokens:[String],at stamp:Date,title:String,answer:String?)throws->Bool {
+  @discardableResult func concludeReview(_ tokens:[String],at stamp:Date,title:String,answer:String?,
+                                       activity:ActivityTrace?=nil, posted:Date?=nil)throws->Bool {
     guard !tokens.isEmpty else{return false}
     try execute("BEGIN IMMEDIATE")
     do {
       for token in tokens {
         try execute("UPDATE auto_checks SET done=1 WHERE token=? AND stamp=? AND done=0",[.text(token),.instant(stamp)])
         if sqlite3_changes(db) != 1 {try execute("ROLLBACK");return false}
+      }
+      let now=posted ?? stamp
+      let settings=try facts()
+      let latest=try page(limit:1).last
+      let waitingForReply=latest.map { $0.isQuestion && $0.reply==nil && (0...300).contains(now.timeIntervalSince($0.created)) } ?? false
+      if try pendingActivity(at:now) != nil || waitingForReply {
+        try execute("COMMIT");return false
+      }
+      if let activity, settings.prompts, settings.autoResponses==true,try isRecallEnabled(),
+          tokens.contains("change/"+String(SignalReview.minute(activity.at))),
+          (0...245).contains(now.timeIntervalSince(activity.at)),
+          (latest?.created ?? .distantPast)<=stamp,
+          (activity.screen==nil || settings.mac), (activity.travelling==nil || settings.usesPlaces==true) {
+        let examples=try activities(at:now,limit:1000)
+        let question=activity.question(from:examples)
+        let line=answer.flatMap { text -> String? in
+          guard text.count<=100,!text.contains("?"),!text.contains("？"),
+            !text.contains("你在"),!text.contains("你正在"),!text.contains("你刚"),
+            !activity.detail.isEmpty || !text.contains("走动"),
+            activity.motion != .wrist || !["走","跑","步","运动"].contains(where:text.contains)
+          else{return nil}
+          return text
+        }
+        try attachQuestion(question,at:now,insight:line)
+        try execute("COMMIT");return true
       }
       if let answer {
         let value=try checked(title),result=try checked(answer)
@@ -474,5 +503,143 @@ extension ConversationStore {
     if !preference.isEmpty {rows.append(preference)}
     let marks=context.share ? context.observations(now:now,zone:zone,following:custom):[]
     return .init(transcript:rows.joined(separator:"\n"),events:diary+marks,profile:context.analysisContext(at:now,zone:zone,following:custom))
+  }
+}
+
+extension ConversationStore {
+  // Extra tables, with foreign keys into the existing conversation. The
+  // prompt is a one-turn capability. Inserting any other turn consumes it.
+  private func createActivityTables() throws {
+    try execute("""
+      CREATE TABLE IF NOT EXISTS activity_questions(
+        id INTEGER PRIMARY KEY CHECK(id=1), question INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        trace TEXT NOT NULL, guess TEXT NOT NULL)
+      """)
+    try execute("""
+      CREATE TABLE IF NOT EXISTS activity_examples(
+        turn INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+        trace TEXT NOT NULL, name TEXT NOT NULL)
+      """)
+    try execute("CREATE TRIGGER IF NOT EXISTS supersedeActivity AFTER INSERT ON turns BEGIN DELETE FROM activity_questions; END")
+    try execute("CREATE TRIGGER IF NOT EXISTS changedActivity AFTER UPDATE OF user,occurred,kind ON turns BEGIN DELETE FROM activity_examples WHERE turn=old.id; DELETE FROM activity_questions WHERE question=old.id; END")
+  }
+
+  private func encodeTrace(_ value:ActivityTrace)throws->String {
+    String(decoding:try JSONEncoder().encode(value),as:UTF8.self)
+  }
+  private func decodeTrace(_ row:OpaquePointer)throws->ActivityTrace {
+    guard let text=sqlite3_column_text(row,1),sqlite3_column_bytes(row,1)<4096 else{throw Failure.storage}
+    return try JSONDecoder().decode(ActivityTrace.self,from:Data(String(cString:text).utf8))
+  }
+
+  private func purgeActivitySources(previous:ProfileFacts,current:ProfileFacts,reset:Bool)throws {
+    let screen=previous.mac && !current.mac
+    let movement=previous.usesPlaces==true && current.usesPlaces != true
+    if reset || !current.prompts || current.autoResponses != true || screen || movement {
+      try execute("DELETE FROM activity_questions")
+    }
+    if reset {try execute("DELETE FROM activity_examples");return}
+    guard screen || movement else{return}
+    var rows=[(Int64,ActivityTrace)]()
+    try execute("SELECT turn,trace FROM activity_examples") { row in
+      var trace=try self.decodeTrace(row)
+      if screen {trace.screen=nil}
+      if movement {trace.travelling=nil}
+      rows.append((sqlite3_column_int64(row,0),trace))
+    }
+    for (id,entry) in rows {
+      try execute("UPDATE activity_examples SET trace=? WHERE turn=?",[.text(try encodeTrace(entry)),.number(id)])
+    }
+  }
+
+  func activities(at now:Date, limit:Int?=nil)throws->[ActivityExample] {
+    guard try isRecallEnabled() else{return []}
+    var rows=[ActivityExample]()
+    try execute("""
+      SELECT a.turn,a.trace,a.name FROM activity_examples a JOIN turns t ON t.id=a.turn
+      WHERE t.kind=2 AND t.excluded=0 AND t.created<=? AND t.occurred<=?
+      ORDER BY t.occurred DESC, t.id DESC LIMIT ?
+      """,[.instant(now),.instant(now),.number(Int64(limit.map{max(0,$0)} ?? -1))]) { row in
+        guard let label=sqlite3_column_text(row,2) else {throw Failure.storage}
+        rows.append(ActivityExample(id:sqlite3_column_int64(row,0),trace:try self.decodeTrace(row),name:String(cString:label)))
+      }
+    return rows
+  }
+
+  struct PromptLink {
+    let id:Int64
+    let trace:ActivityTrace
+    let guess:String?
+    let asked:Date
+  }
+  func pendingActivity(at now:Date)throws->PromptLink? {
+    guard try isRecallEnabled() else{return nil}
+    var result:PromptLink?
+    try execute("""
+      SELECT t.id,p.trace,p.guess,t.created FROM activity_questions p JOIN turns t ON p.question=t.id
+      WHERE t.id=(SELECT max(id) FROM turns) AND t.kind=3 AND t.excluded=0
+        AND t.reply IS NULL AND t.created<=? AND t.created>=?
+      """,[.instant(now),.instant(now.addingTimeInterval(-3600))]) { row in
+      let text=sqlite3_column_text(row,2).map{String(cString:$0)} ?? ""
+      result=PromptLink(id:sqlite3_column_int64(row,0),trace:try self.decodeTrace(row),
+        guess:text.isEmpty ? nil:text,asked:Date(timeIntervalSince1970:sqlite3_column_double(row,3)))
+    }
+    return result
+  }
+
+  private func attachQuestion(_ question:ActivityQuestion, at now:Date, insight:String?)throws {
+    let line=insight.map{$0+"\n"+question.text} ?? question.text
+    let key=try append(line,kind:.observation,created:now,occurred:question.trace.at)
+    try execute("INSERT INTO activity_questions(id,question,trace,guess) VALUES(1,?,?,?)",
+      [.number(key),.text(try encodeTrace(question.trace)),.text(question.guess ?? "")])
+  }
+  private func saveActivity(_ label:String, trace:ActivityTrace, answered:Date)throws {
+    let id=try append(label,kind:.note,created:answered,occurred:trace.at)
+    try execute("INSERT INTO activity_examples(turn,trace,name) VALUES(?,?,?)",
+      [.number(id),.text(try encodeTrace(trace)),.text(label)])
+  }
+
+  /// An answer must refer to the same question the user saw. A delayed
+  /// acknowledgement, a new topic or another device can never train a guess.
+  func answerActivity(_ words:String, after visible:Int64?, at now:Date)throws->String? {
+    guard let visible,try isRecallEnabled() else{return nil}
+    try execute("BEGIN IMMEDIATE")
+    do {
+      let result=try handleActivity(words,after:visible,at:now)
+      try execute("COMMIT")
+      return result
+    } catch {try? execute("ROLLBACK");throw error}
+  }
+  private func handleActivity(_ words:String,after visible:Int64,at now:Date)throws->String? {
+    guard try isRecallEnabled(),let last=try page(limit:1).last,last.id==visible,!last.excluded else{return nil}
+    if let question=try pendingActivity(at:now),question.id==visible {
+      let f=try facts()
+      guard f.prompts,f.autoResponses==true else{return nil}
+      let answer=ActivityReply.parse(words,guess:question.guess,shortAnswer:now.timeIntervalSince(question.asked)<=900)
+      switch answer {
+      case .skip:
+        try execute("DELETE FROM activity_questions")
+        return "这次跳过。"
+      case .reject:
+        try attachQuestion(.init(trace:question.trace,guess:nil,text:"那会儿你在做什么？"),at:now,insight:nil)
+        return ""
+      case .accept(let name):
+        try saveActivity(name,trace:question.trace,answered:now)
+        return "已记进健康档案，"+question.trace.time+"在"+name+"。"
+      case .unrelated: return nil
+      }
+    }
+    guard last.kind == .note,(0...3600).contains(now.timeIntervalSince(last.created)),
+          let previous=try activities(at:now,limit:1).first,previous.id==last.id else{return nil}
+    let input=ActivityReply.compact(words)
+    if ["不是","不是的","猜错了","记错了","刚才记错了","刚才说错了","删掉这次活动","忘掉这次活动"].contains(input) {
+      try exclude(last.id,true)
+      return "已从健康档案移除这次活动。"
+    }
+    guard ["刚才说错了","刚刚说错了","我说错了","我记错了","我刚才说错了","说错了","更正","纠正","记错了","不对","不是","猜错了"].contains(where:input.hasPrefix),
+          case .accept(let name)=ActivityReply.parse(words,guess:previous.name,shortAnswer:false) else{return nil}
+    try exclude(last.id,true)
+    try saveActivity(name,trace:previous.trace,answered:now)
+    return "已改好，"+previous.trace.time+"在"+name+"。"
   }
 }

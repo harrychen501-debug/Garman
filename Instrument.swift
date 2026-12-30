@@ -56,9 +56,16 @@ struct Instrument: Sendable {
     "bpm", "brpm", "ms", "%", "%", "%", "steps", "kcal", "min", "floors", "min",
     "%",
   ]
-  // Slot 8 accepts only a dedicated vigorous counter, never the weighted
-  // intensityMinutes service. Floors are collected for file
-  // compatibility but not presented or included in an interpretation.
+  // A positive combined intensity total can't be split into moderate and
+  // vigorous minutes. Only zero determines both components unambiguously.
+  static func vigorousMinutes(separate: Double?, combined: Double?) -> Double? {
+    if let separate {
+      return (0...1440).contains(separate) && separate.rounded() == separate ? separate : nil
+    }
+    return combined == 0 ? 0 : nil
+  }
+
+  // Floors are collected for file compatibility only.
   static let metricIcons = [
       [198, 495, 511, 511, 254, 124, 56, 16], [16, 84, 214, 471, 471, 455, 455, 386],
       [0, 68, 68, 170, 273, 0, 511], [16, 56, 56, 124, 254, 254, 190, 124, 56],

@@ -1,5 +1,38 @@
 import Foundation
 
+/// On a short wake, the band can send the current levels once before the
+/// device identity response. Keep only the latest of each, in this link.
+struct BandOpeningSamples {
+  private var link: Date?
+  private var expected: String?
+  private var pending = [MetricKind: MetricSample]()
+
+  mutating func hold(_ sample: MetricSample, since start: Date, paired: String) -> Bool {
+    guard sample.origin == .watch, sample.timestampIsMeasurement != false,
+          sample.timestamp >= start, sample.value.isFinite,
+          sample.value.rounded() == sample.value else { return false }
+    switch sample.kind.rawValue {
+    case "bodyBattery": guard (0...100).contains(sample.value) else { return false }
+    case "intensityMinutes": guard (0...32766).contains(sample.value) else { return false }
+    default: return false
+    }
+    if link != start || expected != paired {
+      pending.removeAll()
+      link = start
+      expected = paired
+    }
+    if let old = pending[sample.kind], old.timestamp > sample.timestamp { return true }
+    pending[sample.kind] = sample
+    return true
+  }
+
+  mutating func take(confirmed device: String, since start: Date) -> [MetricSample] {
+    defer { self = Self() }
+    guard expected == device, link == start else { return [] }
+    return pending.values.sorted { $0.timestamp < $1.timestamp }
+  }
+}
+
 /// Only live, attributed readings pass through this memory buffer. The
 /// account-wide chart cache cannot identify the peripheral that sent a point.
 struct PanelTrail {

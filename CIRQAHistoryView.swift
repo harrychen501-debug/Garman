@@ -119,6 +119,45 @@ struct BandTimedSample: Sendable {
     let value: Double
 }
 
+/// The extra byte on a CIRQA 5019 monitor record is not in the public profile.
+/// Keep it separate from measurements until this band's live changes establish
+/// both the meaning and the minute boundary on this civil day.
+struct CIRQAEnergyMinutes: Sendable {
+    private var bySecond = [Int: Int]()
+    mutating func include(_ levels: [Int: Int]) {
+        // Conflicting frames cannot supply a level or validate another frame.
+        bySecond.merge(levels) { a,b in a == b ? a : -1 }
+    }
+    func verified(on days: [DayReview]) -> [BandTimedSample] {
+        guard !bySecond.isEmpty else { return [] }
+        var result = [BandTimedSample]()
+        for day in days {
+            let observations = day.track("bodyBattery").points
+            let start = Int(day.window.start.timeIntervalSince1970)
+            var anchors = 0, transitions = 0, distinct = Set<Int>()
+            var mismatch = false
+            for (minute, point) in observations where !point.recovered {
+                let t = start + minute * 60
+                // Only use the minute-boundary notification. Reconnect
+                // snapshots, carried-forward values and cloud rows don't count.
+                let offset = point.date.timeIntervalSince1970 - Double(t)
+                guard (1...4).contains(offset), let value = bySecond[t], value >= 0 else { continue }
+                guard Double(value) == point.value else { mismatch = true; break }
+                anchors += 1
+                distinct.insert(value)
+                if let previous = bySecond[t-60], previous >= 0, previous != value { transitions += 1 }
+            }
+            guard !mismatch, anchors >= 8, distinct.count >= 4, transitions >= 4 else { continue }
+            for minute in 0..<day.window.minutes where observations[minute] == nil {
+                let t = start + minute * 60
+                guard let value = bySecond[t], (0...100).contains(value) else { continue }
+                result.append(BandTimedSample(id:"bodyBattery",date:Date(timeIntervalSince1970:Double(t)),value:Double(value)))
+            }
+        }
+        return result
+    }
+}
+
 enum BandBackfill {
     /// Read on a background task. Both endpoints are inclusive, and no sample
     /// inherits a file's creation, download or modification time.
@@ -126,20 +165,31 @@ enum BandBackfill {
         var audit=BandCalorieAudit()
         return load(folder,since:since,through:through,calories:&audit)
     }
-    static func load(_ folder:URL,since:Date,through:Date,calories:inout BandCalorieAudit)->[BandTimedSample] {
+    static func load(_ folder:URL,since:Date,through:Date,calories:inout BandCalorieAudit,
+                     energyReference: (unit: UInt32, days: [DayReview])? = nil)->[BandTimedSample] {
         guard since <= through, let files = try? BandFITFile.latest(in: folder) else { return [] }
         var unique = [String: [Date: BandTimedSample]]()
+        var energy = CIRQAEnergyMinutes()
         for file in files {
             if Task.isCancelled { return [] }
             // A device can also send a nonnumeric transport type, saved as 0.
             guard [0, 4, 15, 28, 32, 70].contains(file.type),
                   let data = try? Data(contentsOf: file.url, options: .mappedIfSafe) else { continue }
             var reader = BandFITSummary(type: file.type)
+            reader.expectedMonitorUnit = energyReference?.unit
             guard reader.decode(Array(data), during: since...through), reader.type != 5 else { continue }
+            energy.include(reader.minuteLevels)
             if reader.type==32 {calories.include(reader.calorieReferences,through:through)}
             // Later versions win if separate files overlap on a metric/second.
             for point in reader.timed {
                 unique[point.id, default: [:]][point.date] = point
+            }
+        }
+        if let reference = energyReference {
+            let primary = Set((unique["bodyBattery"] ?? [:]).keys.map { Int($0.timeIntervalSince1970 / 60) })
+            for point in energy.verified(on: reference.days)
+            where since...through ~= point.date && !primary.contains(Int(point.date.timeIntervalSince1970 / 60)) {
+                unique["bodyBattery",default:[:]][point.date] = point
             }
         }
         return unique.values.flatMap(\.values).sorted {
@@ -248,6 +298,8 @@ private struct BandFITSummary {
     private var stressRange = SampleRange()
     private var breathRange = SampleRange()
     private(set) var timed = [BandTimedSample]()
+    var expectedMonitorUnit: UInt32?
+    private(set) var minuteLevels = [Int:Int]()
     private(set) var calorieReferences=[BandCalorieAudit.Reference]()
     var collectReview = false
     private(set) var profile:ProfileBasics?
@@ -684,6 +736,7 @@ private struct BandFITSummary {
             pos += header
             var defs = [Int:Definition]()
             var clock = Clock()
+            var matchingMonitor = false
             var sleep=SleepFrame()
             let frameBegin=timed.count
             var row=[Int:Int]()
@@ -780,6 +833,24 @@ private struct BandFITSummary {
                 pos += def.developer
                 guard pos <= end else { return false }
                 let t = clock.resolve(def.message, row, compressed: compressed ? h & 31 : nil)
+                if def.message == 0 {
+                    matchingMonitor = expectedMonitorUnit.map {
+                        $0 > 0 && row[0] == 32 && row[1] == 1 && row[2] == 5019 && row[3] == Int($0)
+                    } ?? false
+                }
+                if matchingMonitor, def.message == 227, t > 0, t <= cutoff, t % 60 == 0,
+                   row[4] == 1, let level = row[3], (0...100).contains(level),
+                   def.developer == 0, def.fields.count == 5,
+                   def.fields.map(\.id) == [1,0,2,3,4], def.fields.map(\.length) == [4,2,1,1,1],
+                   def.fields.map(\.base) == [6,3,1,1,1], let window {
+                    // The timestamp closes the preceding minute. Do not
+                    // infer the value from stress or interpolate missing bytes.
+                    let start = t + 631065600 - 60
+                    if window.contains(Date(timeIntervalSince1970:Double(start))) {
+                        if let old = minuteLevels[start], old != level { minuteLevels[start] = -1 }
+                        else { minuteLevels[start] = level }
+                    }
+                }
                 if def.message==0 || sleep.identified {
                     sleep.observe(def.message,row,time:t,definition:def,compressed:compressed)
                 }
@@ -816,16 +887,20 @@ private struct BandFITSummary {
 extension ReviewArchive {
     // The original FIT decoder also validates all frames and header CRCs.
     // Consume a file only after the entire file was accepted.
-    mutating func readFIT(_ directory:URL) throws {
+    @discardableResult
+    mutating func readFIT(_ directory:URL, monitorUnit:UInt32? = nil) throws -> CIRQAEnergyMinutes {
+        var energy = CIRQAEnergyMinutes()
         let start=only?.start ?? lowerBound ?? .distantPast, end=only?.end ?? now
         for file in try BandFITFile.latest(in:directory) {
             try Task.checkCancellation()
             guard [0,4,15,20,28,32,44,49,68,70,72,73,79,82].contains(file.type) else {continue}
             var reader=BandFITSummary(type:file.type)
             reader.collectReview=true
+            reader.expectedMonitorUnit = monitorUnit
             guard let data=try? Data(contentsOf:file.url,options:.mappedIfSafe),
                   reader.decode(Array(data),during:start...end) else {failedFiles+=1;continue}
             guard reader.type != 5 else {continue}
+            energy.include(reader.minuteLevels)
             if reader.type==32 {calorieAudit.include(reader.calorieReferences,through:now)}
             if reader.type==4,let stamp=reader.created,let value=reader.profile {
                 let at=Date(timeIntervalSince1970:Double(stamp)+631065600)
@@ -845,6 +920,7 @@ extension ReviewArchive {
             for session in reader.recordedSessions {add(session)}
             for nap in reader.recordedNaps {add(nap)}
         }
+        return energy
     }
 }
 

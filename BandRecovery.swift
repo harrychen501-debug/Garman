@@ -65,6 +65,7 @@ struct SleepReadGate {
         guard !preview, !isMaintainingLocalStorage, !isClearingReadingHistory,
               let device=bluetooth.bandArchiveID, device==watchUnitID else {return}
         let folder=AppPaths.directory("CIRQA").appendingPathComponent(device).appendingPathComponent("FIT")
+        let root=folder.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let end=Date()
         // Cover the full analysis day and the last hour even after midnight.
         let start=min(Calendar.current.startOfDay(for:end),end.addingTimeInterval(-3600))
@@ -73,7 +74,8 @@ struct SleepReadGate {
         bandReadTask?.cancel()
         let read=Task.detached(priority:.utility) {
             var audit=BandCalorieAudit()
-            let samples=BandBackfill.load(folder,since:start,through:end,calories:&audit)
+            let reference=ReviewArchive.batteryReference(root:root,device:device,since:start,through:end)
+            let samples=BandBackfill.load(folder,since:start,through:end,calories:&audit,energyReference:reference)
             return BandRecoveryIndex(device:device,samples:samples,audit:audit)
         }
         bandReadTask=read

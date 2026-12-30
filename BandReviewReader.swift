@@ -21,8 +21,9 @@ extension ReviewArchive {
     else {
       throw CocoaError(.fileReadNoPermission)
     }
+    var energy = CIRQAEnergyMinutes()
     if FileManager.default.fileExists(atPath: fit.path) {
-      do { try result.readFIT(fit) } catch is CancellationError { throw CancellationError() } catch
+      do { energy = try result.readFIT(fit, monitorUnit: unit) } catch is CancellationError { throw CancellationError() } catch
       { result.failedFiles += 1 }
     }
     if FileManager.default.fileExists(atPath: journals.path) {
@@ -59,7 +60,31 @@ extension ReviewArchive {
         } catch { result.failedFiles += 1 }
       }
     }
+    if result.failedFiles == 0, !result.invalidRows {
+      for point in energy.verified(on: Array(result.days.values)) {
+        result.add(point.id, at:point.date, value:point.value, recovered:true)
+      }
+    }
     return result
+  }
+
+  /// For the short live plot, read only tagged battery rows in the same
+  /// journal days. This never writes to the journal or replaces the live tile.
+  static func batteryReference(root:URL,device:String,since:Date,through end:Date,
+                               zone:TimeZone = .current) -> (unit:UInt32,days:[DayReview])? {
+    guard let unit=UInt32(device), unit>0, String(unit)==device, since<=end,
+          end.timeIntervalSince(since)<=26*3600 else {return nil}
+    let folder=root.resolvingSymlinksInPath().appendingPathComponent("Telemetry")
+    guard folder.standardizedFileURL.path==folder.resolvingSymlinksInPath().standardizedFileURL.path else {return nil}
+    var reference=Self(now:end,zone:zone)
+    let names=Set([since,end].map {reference.today.window.display($0,format:"yyyy-MM-dd")+".jsonl"})
+    for name in names {
+      let file=folder.appendingPathComponent(name)
+      guard FileManager.default.fileExists(atPath:file.path) else {continue}
+      do {try reference.readJournal(file,device:device,batteryOnly:true)} catch {return nil}
+    }
+    guard !reference.invalidRows, !Task.isCancelled else {return nil}
+    return (unit,Array(reference.days.values))
   }
 
   /// After a restart, only a recently measured battery reading from the
@@ -112,7 +137,7 @@ extension ReviewArchive {
 
   /// Read once and bound lines. Untagged rows from old versions cannot be
   /// safely attributed to the paired device, even if a single band is nearby.
-  private mutating func readJournal(_ url: URL, device: String) throws {
+  private mutating func readJournal(_ url: URL, device: String, batteryOnly:Bool=false) throws {
     let attrs = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
     guard attrs.isRegularFile == true, attrs.isSymbolicLink != true else {
       throw CocoaError(.fileReadNoPermission)
@@ -120,8 +145,10 @@ extension ReviewArchive {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
     var clock = JournalClock()
+    let batteryName=Data("bodyBattery".utf8)
     func consume(_ line: Data) {
       guard !line.isEmpty else { return }
+      if batteryOnly, line.range(of:batteryName) == nil {return}
       guard let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
         invalidRows = true
         return
@@ -134,6 +161,7 @@ extension ReviewArchive {
         return
       }
       guard owner == device else { return }
+      if batteryOnly, obj["kind"] as? String != "bodyBattery" {return}
       guard let id = obj["kind"] as? String, let token = obj["timestamp"] as? String,
         let v = obj["value"] as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID()
       else {

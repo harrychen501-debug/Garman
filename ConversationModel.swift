@@ -92,7 +92,7 @@ struct QuickQuestions {
     guard facts.prompts else{inquiry=nil;return}
     do {
       inquiry=try store.pendingInquiry(at:stamp,zone:zone)
-      guard inquiry==nil,try store.lastFollowUp(at:stamp,zone:zone)==nil else{return}
+      guard inquiry==nil,try store.pendingActivity(at:stamp)==nil,try store.lastFollowUp(at:stamp,zone:zone)==nil else{return}
       let matches=try store.personalRecords(now:stamp,zone:zone).observations
       guard let next=facts.inquiry(at:stamp,zone:zone,context:signals,recorded:matches,following:following),
             try store.presentInquiry(next,at:stamp,after:items.last?.id) else{return}
@@ -129,6 +129,10 @@ struct QuickQuestions {
   private var finished: (() ->Void)?
   var busy:Bool { pendingID != nil }
   var ready:Bool { store != nil && scope != nil }
+  var waitingForActivity:Bool {
+    guard memory,!browsing,let store,let last=items.last,last.isInquiry else{return false}
+    return (try? store.pendingActivity(at:profileNow))?.id==last.id
+  }
   var canSend:Bool {
     ready && !busy && AnalysisPacket.cleanQuestion(draft) != nil && (!note || occurred<=Date())
   }
@@ -275,6 +279,10 @@ struct QuickQuestions {
       }
     } catch {message="本机对话记录读取失败。"}
   }
+  func activities(scope key:String,now:Date) throws->[ActivityExample] {
+    guard key==scope,let store else{throw ConversationStore.Failure.invalidDevice}
+    return memory ? try store.activities(at:now):[]
+  }
   func personalRecords(scope key:String,now:Date,zone:TimeZone) throws -> (observations:[PersonalEvent],notes:[ConversationTurn]) {
     guard key==scope, let store else {throw ConversationStore.Failure.invalidDevice}
     var items=try store.personalRecords(now:now,zone:zone)
@@ -416,6 +424,9 @@ struct QuickQuestions {
       }
       done("今天屏幕使用约 "+ProfileDay.duration(d.active)+"，连续工作 "+ProfileDay.duration(d.currentUse(at:stamp))+"。")
       return true
+    }
+    if memory,!browsing,let response=try store.answerActivity(text,after:items.last?.id,at:stamp) {
+      profileRevision=UUID();browse();done(response);return true
     }
     inquiry=memory && !browsing ? try store.pendingInquiry(at:stamp,zone:zone):nil
     if memory,!browsing,inquiry==nil,s.count<=10,

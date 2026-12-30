@@ -201,15 +201,22 @@ struct DayReview: Sendable {
     }
   }
   private(set) var activities = [Date: Activity]()
+  private var sawShortActivity = false
   private var napRevisions = [Date: BandNap]()
   var naps: [BandNap] {
     napRevisions.values.filter { !$0.deleted && $0.duration != nil }.sorted { $0.start < $1.start }
   }
+  private func visible(_ key: String) -> Bool {
+    key != "pushes" && key != "fitPushes" && key != "rmssd60"
+  }
   var hasData: Bool {
-    // Preserve compatibility with old records without counting hidden-only days.
-    func included(_ key: String) -> Bool { key != "pushes" && key != "fitPushes" && key != "rmssd60" }
-    return !naps.isEmpty || tracks.keys.contains(where: included) || last.keys.contains(where: included)
+    !naps.isEmpty || tracks.keys.contains(where: visible) || last.keys.contains(where: visible)
       || hasSleep || !activities.isEmpty
+  }
+  /// A suggestion (e.g. sleep need) alone is not an observed day.
+  var hasEventCoverage: Bool {
+    hasSleep || last["sleepScore"] != nil || !activities.isEmpty || sawShortActivity ||
+      !napRevisions.isEmpty || tracks.keys.contains(where: visible)
   }
   private static let ranges: [String: ClosedRange<Double>] = [
     "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766, "rmssd60": 0.00001...512,
@@ -281,7 +288,10 @@ struct DayReview: Sendable {
     // Ignore accidental taps in the review and its derived statistics only.
     // A valid timer excludes pauses. Elapsed time is the fallback when absent.
     let seconds = session.timerSeconds.map { Double($0) } ?? session.end.timeIntervalSince(session.start)
-    guard seconds >= 30 else { return }
+    guard seconds >= 30 else {
+      if seconds > 0 { sawShortActivity = true }
+      return
+    }
     activities[session.start] = session
   }
   func stageColumns(_ count: Int) -> [Int: Int] {

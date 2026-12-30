@@ -42,7 +42,8 @@ enum ScanBody {
   private static func ease(_ v:Double)->Double {let x=min(1,max(0,v));return x*x*(3-2*x)}
   static func width(_ large:Bool)->Int {large ? 174:136}
   static func height(_ large:Bool)->Int {large ? 266:208}
-  static func render(_ angle: Double, expansion: Double = 0,large:Bool=false) -> [UInt8] {
+  static func render(_ angle: Double, expansion: Double = 0,large:Bool=false,
+                     sway:Double=0, lightHands:Bool=false) -> [UInt8] {
     let cols=Self.width(large),rows=Self.height(large)
     let magnification=Double(rows)/208
 
@@ -50,6 +51,7 @@ enum ScanBody {
       return [UInt8](repeating:0,count:cols*rows)
     }
     let c=cos(angle),s=sin(angle),air=max(0,min(1,expansion))
+    let lean=sway.isFinite ? max(-1,min(1,sway)) : 0
     // Average four subpixels inside each lamp to soften the silhouette in motion.
     let width=2*cols,height=2*rows
     var pos=[Corner]()
@@ -58,7 +60,9 @@ enum ScanBody {
       let ribs=ease((p.y-29)/15)*ease((88-p.y)/27)
       let lift=air*ease((89-p.y)/38)*ease((49-abs(p.x))/19)
       let chest=ribs*lift
-      let x=p.x*(1+chest*0.024)
+      // Shift weight over planted feet. The upper body moves less than
+      // one lamp width. Keep the hands on the same depth-tested surface.
+      let x=p.x*(1+chest*0.024)+lean*ease((190-p.y)/148)
       let z=p.z+lift*0.19+chest*(0.62+0.057*p.z)
       let h=p.y-lift*0.88-chest*0.38
       let depth=z*c-x*s
@@ -107,6 +111,7 @@ enum ScanBody {
             else if r2<20.25 {mark=4}
             else if (h-55)*(h-55)/97+(a-9)*(a-9)/30<1 {mark=1}
           } else if h>193 {mark=5}
+          else if lightHands && h>90 && a>43 {mark=6}
           image[i]=UInt8(level|(mark<<3))
         }
       }

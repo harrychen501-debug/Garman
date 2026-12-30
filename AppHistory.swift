@@ -187,6 +187,7 @@ import UniformTypeIdentifiers
             try MetricSeriesStore.clearingHistory { try mutation(root) }
         }
         panelTrail = PanelTrail()
+        bandMotion = StepFeedback()
         history = [:]; seriesDays = [:]; loadedHistoryDays = []; historyReadIssues = [:]
         pendingChartSaves = [:]; chartSaveRevisions = [:]; lastSeriesRefresh = [:]; seriesNotes = [:]
         // Reset revisions only on success; failure keeps the original store and retry data.

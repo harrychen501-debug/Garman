@@ -116,12 +116,12 @@ final class WatchBluetooth: NSObject, ObservableObject {
         }
     }
 
-    func saveBandAlarm(_ original: BandAlarm?, minutes: Int, smart: Bool) {
+    func saveBandAlarm(_ original: BandAlarm?, minutes: Int, smart: Bool, schedule: BandAlarmRepeat) {
         guard !alarmBusy else { return }
         guard (0..<1440).contains(minutes) else { alarmMessage = "闹钟时间无效"; return }
-        if let original, original.minutes == minutes, original.smart == smart { return }
+        if let original, original.minutes == minutes, original.smart == smart, original.schedule == schedule { return }
         performBandAlarm(original, confirmation: "手环已确认保存闹钟") { send in
-            try await BandAlarmService.save(original, minutes: minutes, smart: smart, send: send)
+            try await BandAlarmService.save(original, minutes: minutes, smart: smart, schedule: schedule, send: send)
         }
     }
 
@@ -563,13 +563,17 @@ final class WatchBluetooth: NSObject, ObservableObject {
     private var linkBusy: Bool {
         isTransferringFiles || alarmBusy || watchFaceBusy || watchFaceOpenBusy || connectIQInstallBusy || connectIQSettingsBusy
     }
-    private var originalBand: Bool {
+    /// A hint for holding early counters in memory. Only bandArchiveID can
+    /// authorize a write, after the current peripheral identifies itself.
+    var pairedBandID: String? {
         guard let id = selected?.identifier,
               let value = AppPreferences.shared.string(forKey: "cirqaReviewBand")?.split(separator:"|"),
-              value.count == 2, UUID(uuidString: String(value[0])) == id, let unit = UInt32(value[1]), unit > 0
-        else { return false }
-        return id.uuidString == AppPreferences.shared.string(forKey:"watchIdentifier")
+              value.count == 2, UUID(uuidString: String(value[0])) == id, let unit = UInt32(value[1]), unit > 0,
+              id.uuidString == AppPreferences.shared.string(forKey:"watchIdentifier")
+        else { return nil }
+        return String(unit)
     }
+    private var originalBand: Bool { pairedBandID != nil }
     private var unanswered: Bool {
         isConnected && !linkBusy && !protocolReady && !canSyncFiles && bandArchiveID == nil && sessionStarted &&
             liveSampleCount == 0 && lastLiveSampleAt == nil && registeredMetrics.isEmpty && selected?.state == .connected

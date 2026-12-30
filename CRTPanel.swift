@@ -70,6 +70,7 @@ private struct Scanner: View {
   let respiration: Double?
   let energy: Double?
   let stepped: Date?
+  let handAt: Date?
   let snapshot: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var angle = 0.0
@@ -110,8 +111,9 @@ private struct Scanner: View {
     let f = BodyFeedback(
       seconds: date.timeIntervalSinceReferenceDate, heart: heart, respiration: respiration,
       energy: energy, stepAge: stepped.map { date.timeIntervalSince($0) },
-      reduceMotion: reduceMotion)
-    let pixels = ScanBody.render(previewAngle ?? angle, expansion: f.expansion,large:large).map(f.ink)
+      reduceMotion: reduceMotion, handActivity:StepFeedback.intensity(at:date,last:handAt))
+    let pixels = ScanBody.render(previewAngle ?? angle, expansion: f.expansion,large:large,
+                                 sway:f.sway,lightHands:f.hands>0).map(f.ink)
     return Image(decorative: Instrument.bitmap(pixels, width: ScanBody.width(large), transparent: true), scale: 2)
       .interpolation(.none)
   }
@@ -411,6 +413,7 @@ private struct ReviewSnapshot {
   @State private var hour = 7
   @State private var minute = 0
   @State private var smart = false
+  @State private var schedule: BandAlarmRepeat = .once
 
   private var minutes: Int { hour * 60 + minute }
   private var busy: Bool { band.alarmBusy || band.isTransferringFiles || !band.isConnected }
@@ -420,7 +423,7 @@ private struct ReviewSnapshot {
   private var canSave: Bool {
     guard !busy, band.alarmsLoaded else { return false }
     guard let original else { return true }
-    return canChange(original) && (minutes != original.minutes || smart != original.smart)
+    return canChange(original) && (minutes != original.minutes || smart != original.smart || schedule != original.schedule)
   }
 
   private func clock(_ value: Int) -> String {
@@ -433,6 +436,7 @@ private struct ReviewSnapshot {
     hour = value / 60
     minute = value % 60
     smart = alarm?.smart ?? false
+    schedule = alarm?.schedule ?? .once
     editing = true
   }
 
@@ -449,7 +453,7 @@ private struct ReviewSnapshot {
         .foregroundStyle(alarm.enabled ? Color.mint : Color.secondary)
         .accessibilityLabel(clock(alarm.minutes) + " 闹钟")
         .help("切换后立即在手环上生效")
-      Text(alarm.repeatLabel).lineLimit(1).help(alarm.repeatLabel)
+      Text(alarm.repeatLabel).lineLimit(1).help(alarm.schedule == .weekday ? "周一至周五" : alarm.repeatLabel)
       Spacer(minLength: 0)
       Text(alarm.smart ? "智能唤醒开" : "智能唤醒关")
         .foregroundStyle(alarm.smart ? Color.mint : Color.secondary).fixedSize()
@@ -476,7 +480,7 @@ private struct ReviewSnapshot {
   private var editor: some View {
     VStack(alignment: .leading, spacing: 7) {
       HStack {
-        Text(original.map { "修改 " + clock($0.minutes) + " 闹钟" } ?? "单次闹钟 · " + clock(minutes))
+        Text(original.map { "修改 " + clock($0.minutes) + " 闹钟" } ?? "添加闹钟")
           .foregroundStyle(.mint)
         Spacer()
         Text(original == nil ? "点「保存」创建闹钟，手环立即生效" : "保存后立即在手环上生效")
@@ -486,6 +490,12 @@ private struct ReviewSnapshot {
         timePicker("小时", $hour, count: 24)
         Text(":")
         timePicker("分钟", $minute, count: 60)
+        Picker("重复", selection: $schedule) {
+          ForEach(BandAlarmRepeat.allCases) { setting in
+            Text(setting.label).tag(setting)
+          }
+        }.labelsHidden().pickerStyle(.menu).frame(width:90)
+          .accessibilityLabel("重复").help("工作日为周一至周五")
         Toggle("智能唤醒", isOn: $smart).toggleStyle(.checkbox).padding(.leading, 8)
           .help("手环可在预定时间前 30 分钟内根据睡眠状态提前唤醒你")
         Spacer(minLength: 0)
@@ -493,7 +503,7 @@ private struct ReviewSnapshot {
         Button("保存") {
           guard editing, canSave else { return }
           editing = false
-          band.saveBandAlarm(original, minutes: minutes, smart: smart)
+          band.saveBandAlarm(original, minutes: minutes, smart: smart, schedule: schedule)
         }.buttonStyle(.borderedProminent).disabled(!canSave)
       }.font(.system(size: 13))
       if smart {
@@ -529,7 +539,7 @@ private struct ReviewSnapshot {
           Text("手环闹钟").foregroundStyle(.mint)
           Button("读取") { band.readBandAlarms() }
           if band.alarmsLoaded {
-            Button("添加单次闹钟") { edit(nil) }
+            Button("添加闹钟") { edit(nil) }
           }
           Spacer(minLength: 0)
           if band.alarmBusy { ProgressView().controlSize(.small) }
@@ -574,7 +584,7 @@ private struct ReviewSnapshot {
   @State private var tab: Int
   @State private var disconnected = false
   @State private var mode = InstrumentDemo.resting
-  @State private var step = StepFeedback()
+
   @State private var demoStep: Date?
   @State private var yesterday = false
   @State private var healthOpen = false
@@ -717,10 +727,10 @@ private struct ReviewSnapshot {
     guard linked, let start = band.connectedSince, let p = model.metrics[k],
       p.origin == .watch, p.timestampIsMeasurement != false, p.value.isFinite,
       p.timestamp >= start, p.timestamp <= t,
-      t.timeIntervalSince(p.timestamp) <= k.definition.freshness,
+      (k.rawValue == "intensityMinutes" || t.timeIntervalSince(p.timestamp) <= k.definition.freshness),
       model.display(k) != "—"
     else { return nil }
-    if let i = Instrument.ids.firstIndex(of: k.rawValue), i >= 6,
+    if (k.rawValue == "intensityMinutes" || (Instrument.ids.firstIndex(of: k.rawValue) ?? -1) >= 6),
       !Calendar.current.isDate(p.timestamp, inSameDayAs: t)
     {
       return nil
@@ -732,16 +742,17 @@ private struct ReviewSnapshot {
     if model.preview { return i < mode.values.count ? Double(mode.values[i]) : nil }
     guard let k = MetricKind(rawValue: Instrument.ids[i]) else { return nil }
     if k == .bodyBattery {return model.energyReading(at:Date())?.value}
-    guard let value = reading(k)?.value else { return nil }
-    if i == 8 && (!(0...1440).contains(value) || value.rounded() != value) { return nil }
-    return value
-  }
-  private func observeSteps() {
-    guard !model.preview, let sample = reading(.steps), let device = band.bandArchiveID else {
-      step = StepFeedback()
-      return
+    if i == 8 {
+      let total = MetricKind(rawValue: "intensityMinutes").flatMap { reading($0)?.value }
+      return Instrument.vigorousMinutes(separate: reading(k)?.value, combined: total)
     }
-    step.observe(sample.value, date: sample.timestamp, device: device, now: Date())
+    return reading(k)?.value
+  }
+  private var step:StepFeedback {
+    guard !model.preview, band.isConnected, !model.isClearingReadingHistory,
+          model.bandMotion.belongs(to:band.bandArchiveID,since:band.connectedSince)
+    else {return StepFeedback()}
+    return model.bandMotion
   }
   private var battery: Int? {
     if model.preview { return mode.battery }
@@ -982,7 +993,7 @@ private struct ReviewSnapshot {
       todayFace()
       Scanner(
         large:largeBody,active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
-        energy: live(4), stepped: model.preview ? demoStep : step.flashedAt,
+        energy: live(4), stepped: model.preview ? demoStep : step.flashedAt, handAt:step.handAt,
         snapshot:model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview")
       )
       .offset(x:figureBox.minX,y:figureBox.minY)
@@ -1110,7 +1121,6 @@ private struct ReviewSnapshot {
     }
   }
   private func resetScope() {
-    step = StepFeedback()
     chat.activate(model,mode:mode,online:linked)
   }
   private var screenUse:ScreenTimeline? {
@@ -1169,9 +1179,9 @@ private struct ReviewSnapshot {
       if visible {unseen=false;chat.suggest(model,mode:mode,online:linked,ask:true)}
     }
     .onChange(of:chat.items.last?.id) {old,new in
-      if !chatOpen,old != nil,new != nil,chat.items.last?.kind == .observation {unseen=true}
+      if !chatOpen,new != nil,chat.items.last?.kind == .observation,old != nil || chat.waitingForActivity {unseen=true}
     }
-    .onChange(of:chat.scope){_,_ in unseen=false}
+    .onChange(of:chat.scope){_,_ in unseen = !chatOpen && chat.waitingForActivity}
     .frame(width: natural.width, height: natural.height)
     .background(Color(red: 5 / 255, green: 12 / 255, blue: 14 / 255))
   }
@@ -1182,7 +1192,6 @@ private struct ReviewSnapshot {
       now = Date()
       onSize(size)
       chat.activate(model,mode:mode,online:linked)
-      observeSteps()
     }
     .onChange(of: model.preview) { _, _ in resetScope() }
     .onChange(of: size) { _, s in onSize(s) }
@@ -1194,8 +1203,7 @@ private struct ReviewSnapshot {
     }
     .onChange(of: model.menuPresented) { _, shown in
       now = Date()
-      if !shown { step = StepFeedback();dragOrigin=nil } else {
-        observeSteps()
+      if !shown { dragOrigin=nil } else {
         chat.activate(model,mode:mode,online:linked)
         if chatOpen {chat.suggest(model,mode:mode,online:linked,ask:true)}
       }
@@ -1210,7 +1218,6 @@ private struct ReviewSnapshot {
     .onChange(of:profileSources.conversationRevision){_,_ in if model.menuPresented && !model.preview {chat.refreshObservations()}}
     .onChange(of:chat.memory){_,_ in if !model.preview {profileSources.refresh(force:true)}}
     .onChange(of:profileSources.revision){_,_ in if model.menuPresented && !model.preview {chat.reloadFacts()}}
-    .onChange(of: model.metrics[.steps]?.timestamp) { _, _ in observeSteps() }
     .onChange(of: band.reviewArchiveID) { _, _ in resetScope() }
     .onChange(of: band.connectedSince) { _, _ in resetScope() }
     .onChange(of: model.localHistoryGeneration) { _, _ in chat.cancel();resetScope() }

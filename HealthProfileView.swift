@@ -33,6 +33,7 @@ import SwiftUI
   private struct Loaded {
     let request:Request
     let data:HealthProfile
+    let activities:[ActivityGroup]
   }
   @State private var snapshot:Loaded?
   @State private var problem=false
@@ -81,7 +82,8 @@ import SwiftUI
       }
       let result=try await withTaskCancellationHandler(operation:{try await job.value},onCancel:{job.cancel()})
       guard request==query,!Task.isCancelled else {return}
-      snapshot=Loaded(request:query,data:result)
+      let examples = query.ready && query.memory ? try chat.activities(scope:key,now:stamp):[]
+      snapshot=Loaded(request:query,data:result,activities:ActivityGroup.group(examples))
     } catch {
       if request==query && !Task.isCancelled {snapshot=nil;problem=true}
     }
@@ -279,6 +281,41 @@ import SwiftUI
       }
     }
   }
+  private struct ActivityGroup:Identifiable {
+    let label:String
+    let count:Int
+    let last:ActivityTrace
+    var id:String {label}
+    static func group(_ events:[ActivityExample])->[Self] {
+      Dictionary(grouping:events,by:{$0.name}).compactMap{label,items -> Self? in
+        guard let last=items.first?.trace else{return nil}
+        return Self(label:label,count:items.count,last:last)
+      }.sorted{$0.last.at==$1.last.at ? $0.label<$1.label:$0.last.at>$1.last.at}
+    }
+  }
+  @ViewBuilder private func confirmed(_ groups:[ActivityGroup])->some View {
+    if !groups.isEmpty {
+      rule
+      LazyVStack(alignment:.leading,spacing:12) {
+        heading("日常活动","你在对话中确认过的")
+        ForEach(groups) { entry in
+          let event=entry.last
+          let date=event.localDay
+          let day=date==today ? "今天":(date.prefix(4)==today.prefix(4) ? ProfileFacts.label(date):date)
+          VStack(alignment:.leading,spacing:4) {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+              Text(verbatim:entry.label).fixedSize(horizontal:false,vertical:true)
+              if entry.count>1 {subtle(String(entry.count)+"次")}
+              Spacer(minLength:0)
+              subtle((entry.count>1 ? "最近  ":"")+day+"  "+event.time)
+            }
+            let detail=event.detail
+            subtle(event.change+(detail.isEmpty ? "":"，"+detail))
+          }.accessibilityElement(children:.combine)
+        }
+      }
+    }
+  }
   @ViewBuilder private var usual:some View {
     let lines=facts.visibleHabits
     if !lines.isEmpty {
@@ -397,6 +434,9 @@ import SwiftUI
             }
         }
         personal(h)
+        if request.memory && request.factsRevision==content.request.factsRevision {
+          confirmed(content.activities)
+        }
         usual
         if let timing=h.timing {Text(timing).help("近 28 天至少 7 晚有连续睡眠阶段，分别取首末记录时间的中位数。")}
         if let movement=h.activity {Text(movement).lineSpacing(4).fixedSize(horizontal:false,vertical:true)}

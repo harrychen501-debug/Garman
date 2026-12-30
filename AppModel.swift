@@ -25,6 +25,8 @@ final class AppModel: ObservableObject {
     @Published var bandHistory=BandRecoveryIndex(device:"",samples:[])
     var bandReadRevision=UUID()
     var panelTrail=PanelTrail()
+    var bandMotion = StepFeedback()
+    private var openingSamples = BandOpeningSamples()
     var bandReadTask:Task<BandRecoveryIndex,Never>?
     @Published var history: [MetricKind: [MetricSample]] = [:]
     var loadedHistoryDays: Set<String> = []
@@ -238,7 +240,10 @@ final class AppModel: ObservableObject {
               let device=bluetooth.bandArchiveID else {return [:]}
         return beatMeter.diagnostics(at:now,device:device,since:start)
     }
-    func clearIntervals(){beatMeter=LiveHRVStreams()}
+    func clearIntervals(){
+        beatMeter=LiveHRVStreams()
+        openingSamples=BandOpeningSamples()
+    }
     private func configureReceivers() {
         bluetooth.onInterval = { [weak self] value,bytes,source,date,counter in
             guard let self,!self.preview,!self.isMaintainingLocalStorage,!self.isClearingReadingHistory,
@@ -274,6 +279,15 @@ final class AppModel: ObservableObject {
                 self.bandHistory=BandRecoveryIndex(device:"",samples:[])
             }
             self.watchUnitID = value
+            if !self.preview, !self.isClearingReadingHistory, self.bluetooth.isConnected,
+               let device = self.bluetooth.bandArchiveID, device == value,
+               let start = self.bluetooth.connectedSince {
+                for sample in self.openingSamples.take(confirmed: device, since: start) {
+                    self.journal.append(sample, device: device)
+                    self.panelTrail.record(sample.kind.rawValue, value: sample.value,
+                                           at: sample.timestamp, device: device)
+                }
+            }
             self.scheduleHealthRefresh()
         }
         bluetooth.onSyncFinished = { [weak self] success in
@@ -523,6 +537,10 @@ final class AppModel: ObservableObject {
         if isClearingReadingHistory { if !preview { journal.append(sample, device: bluetooth.bandArchiveID) }; return }
         if !preview, sample.origin == .watch, sample.timestampIsMeasurement != false,
            let id=bluetooth.bandArchiveID,let since=bluetooth.connectedSince,sample.timestamp>=since {
+            if sample.kind == .steps, bluetooth.isConnected, bluetooth.pairedBandID == id {
+                bandMotion.observe(sample.value, date:sample.timestamp, device:id,
+                                   now:Date(), connectedSince:since)
+            }
             resumeBattery(device:id,since:since,hasFresh:sample.kind == .bodyBattery)
             panelTrail.record(sample.kind.rawValue,value:sample.value,at:sample.timestamp,device:id)
         }
@@ -535,7 +553,13 @@ final class AppModel: ObservableObject {
                 source: "Mac 接收的手表读数 · 每分钟最近一次", refreshedAt: Date())
             mergeSeries([sample.kind: incoming], day: sample.timestamp)
         }
-        if !preview { journal.append(sample, device: bluetooth.bandArchiveID) }
+        if !preview {
+            let device = bluetooth.bandArchiveID
+            if device == nil, bluetooth.isConnected, let start = bluetooth.connectedSince,
+               let paired = bluetooth.pairedBandID,
+               openingSamples.hold(sample, since: start, paired: paired) { return }
+            journal.append(sample, device: device)
+        }
     }
     func log(_ text: String) {
         events.insert(ActivityLog(message: text), at: 0)
