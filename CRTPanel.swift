@@ -993,7 +993,7 @@ private struct ReviewSnapshot {
       todayFace()
       Scanner(
         large:largeBody,active: model.menuPresented && !yesterday, heart: live(0), respiration: live(1),
-        energy: live(4), stepped: model.preview ? demoStep : step.flashedAt, handAt:step.handAt,
+        energy: live(4), stepped: step.flashedAt, handAt:model.preview ? demoStep : step.handAt,
         snapshot:model.preview && PulseRuntime.isDevelopmentBuild && CommandLine.arguments.contains("--render-preview")
       )
       .offset(x:figureBox.minX,y:figureBox.minY)

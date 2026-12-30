@@ -21,7 +21,7 @@ struct BodyFeedback: Equatable, Sendable {
     }
     let amount = reduceMotion || !handActivity.isFinite ? 0 : max(0,min(1,handActivity))
     hands = Int((amount*4).rounded())
-    let walking = stepAge.map { age in
+    let walking = amount > 0 ? 0 : stepAge.map { age in
       age >= 0 && age < 1.6 ? sin(.pi * age / 1.6) : 0
     } ?? 0
     sway = reduceMotion ? 0 : 0.8 * max(walking,amount) * sin(seconds*2.55)
@@ -42,7 +42,7 @@ struct BodyFeedback: Equatable, Sendable {
       expansion = 0
       lungs = 0
     }
-    if !reduceMotion, let age = stepAge, (0..<0.85).contains(age) {
+    if !reduceMotion, amount == 0, let age = stepAge, (0..<0.85).contains(age) {
       foot = age < 0.32 ? 11 : age < 0.57 ? 6 : 4
     } else {
       foot = 0
@@ -75,54 +75,58 @@ struct BodyFeedback: Equatable, Sendable {
   }
 }
 
-/// Visual feedback only. A wrist-worn counter can increase during repeated
-/// hand movements. It is not a raw accelerometer or a gesture identifier.
-/// Keep the device's totals intact, even when the animation is ambiguous.
+/// One visual cue per fresh counter increase. The target is chosen at receipt,
+/// never at draw time. It cannot turn into an activity or alter the counter.
 struct StepFeedback: Sendable {
+  enum Target: Sendable { case hands, feet }
   private var previous: (value: Double, date: Date, device: String)?
-  private var fastPair: (delta: Double, gap: Double)?
-  private(set) var flashedAt: Date?
-  private(set) var handAt: Date?
+  private var cue: (target: Target, date: Date)?
   private(set) var link: Date?
+  var flashedAt: Date? { cue?.target == .feet ? cue?.date : nil }
+  var handAt: Date? { cue?.target == .hands ? cue?.date : nil }
 
   func belongs(to device: String?, since: Date?) -> Bool {
     guard let device, let since else { return false }
     return previous?.device == device && link == since
   }
 
+  // Only sample the Mac inputs when the owner enabled the source. A locked
+  // or sleeping display immediately ends presence, even with recent input.
+  static func target(enabled: Bool, awake: @autoclosure () -> Bool,
+                     idle: @autoclosure () -> TimeInterval?, limit: TimeInterval) -> Target? {
+    guard enabled, awake() else { return .feet }
+    guard let seconds = idle(), seconds.isFinite, seconds >= 0 else { return nil }
+    return seconds < limit ? .hands : .feet
+  }
+
+  mutating func clearCue() { cue = nil }
+
   mutating func observe(
     _ value: Double?, date: Date, device: String, now: Date,
-    calendar: Calendar = .current, connectedSince: Date? = nil
+    calendar: Calendar = .current, connectedSince: Date? = nil,
+    target: @autoclosure () -> Target?
   ) {
     if link != connectedSince { self = Self(); link = connectedSince }
     guard let value, value.isFinite, (0...200_000).contains(value), value.rounded() == value,
           !device.isEmpty, connectedSince.map({date >= $0}) ?? true,
-          (0...3).contains(now.timeIntervalSince(date)) else { self = Self(); return }
-    if let old = previous, old.device == device, old.date == date, old.value == value { return }
+          (0...3).contains(now.timeIntervalSince(date)) else { return }
+    if let old = previous, old.device == device, date <= old.date { return }
     defer { previous = (value, date, device) }
-    flashedAt = nil
-    guard let old=previous, old.device==device,
-          calendar.isDate(old.date,inSameDayAs:date), date>old.date, value>=old.value else {
-      fastPair=nil; handAt=nil; return
-    }
-    let gap=date.timeIntervalSince(old.date), delta=value-old.value
-    guard delta>0 else { fastPair=nil; return }
-    // On CIRQA, short rapid oscillations can arrive as repeated bursts of
-    // 7–8 increments roughly two seconds apart. Ignore a lone batched jump.
-    if (1.2...3.4).contains(gap), (6...10).contains(delta) {
-      if let pair=fastPair, pair.delta+delta >= 13, (pair.delta+delta)/(pair.gap+gap) >= 3.0 {
-        handAt=date
-      }
-      fastPair=(delta,gap)
+    guard let old = previous, old.device == device,
+          calendar.isDate(old.date, inSameDayAs: date), value >= old.value else {
+      clearCue()
       return
     }
-    fastPair=nil
-    // One small delayed fragment sometimes follows a wrist burst. Consume
-    // that tail once without flashing a foot. A walking pace takes effect
-    // immediately and subsequent increments always get their own decision.
-    let delayedTail=handAt.map { date.timeIntervalSince($0)<=8 && delta<=3 && gap>=4 } ?? false
-    handAt=nil
-    if !delayedTail, gap<=60, delta<=max(12,4*gap) { flashedAt=date }
+    let delta = value - old.value
+    guard delta > 0 else { return }
+    // The device can stay silent while the counter is unchanged. Keep the
+    // first fresh increment after a pause, never a historical bulk import.
+    let gap = date.timeIntervalSince(old.date)
+    guard delta <= max(12, 4 * min(60, gap)), let target = target() else {
+      clearCue()
+      return
+    }
+    cue = (target, date)
   }
 
   static func intensity(at now:Date, last:Date?) -> Double {

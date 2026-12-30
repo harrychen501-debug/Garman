@@ -378,7 +378,7 @@ final class ConversationStore {
           guard text.count<=100,!text.contains("?"),!text.contains("？"),
             !text.contains("你在"),!text.contains("你正在"),!text.contains("你刚"),
             !activity.detail.isEmpty || !text.contains("走动"),
-            activity.motion != .wrist || !["走","跑","步","运动"].contains(where:text.contains)
+            !(activity.motion == .wrist || activity.counterDuringMacUse) || !["走","跑","步","运动"].contains(where:text.contains)
           else{return nil}
           return text
         }

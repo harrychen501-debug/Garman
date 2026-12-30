@@ -24,7 +24,9 @@ Garman connects your Garmin CIRQA to your Mac over Bluetooth. Glance at your hea
   <img width="49%" src="Garman-history.png" alt="Overnight sleep stages and recovery above a timeline of yesterday’s readings and activity">
 </p>
 
-**Right now.** The scanline figure follows your pulse and breathing. Its feet light up as you walk. Hover over a label for its meaning or a chart for the reading at that minute. Optional screen tracking shows today’s total and the current work session.
+**Right now.** The scanline figure follows your pulse and breathing. Hover over a label for its meaning or a chart for the reading at that minute. Optional screen tracking shows today’s total and the current work session.
+
+**[See the motion cues](Garman-Motion.gif)**. With screen time enabled, new steps light the hands while the Mac is awake, unlocked and has seen input in the last five minutes. When the display sleeps, the Mac locks, five idle minutes pass or tracking is off, new steps light the feet. The band’s step count stays intact.
 
 **Last night.** Swipe beside the figure or press `←`. One timeline follows sleep from bedtime to waking, even across midnight. Awake periods and gaps stay distinct. If the sleep score is missing, opening this view asks the connected band for it again.
 
@@ -71,7 +73,7 @@ cd Garman
 bash build-release.sh
 ```
 
-The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.7-source.zip) includes the original directory structure, tests, demo and build instructions.
+The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.8-source.zip) includes the original directory structure, tests, demo and build instructions.
 
 [Metric definitions and calculations (Chinese)](CAPABILITIES.md) · [Analysis instructions (Chinese)](Analysis.zh-Hans.md) · [MIT license](LICENSE)
 

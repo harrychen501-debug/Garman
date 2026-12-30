@@ -25,6 +25,15 @@ import Foundation
   private var clock:Timer?
   private var idleCheck:Timer?
   private var breakObservers=[NSObjectProtocol]()
+  // Updated by the same per-band refresh as the screen-time switch. Only the
+  // opt-in is cached. Lock state and idle time are checked on each new count.
+  private var screenOptIn: Bool?
+  func stepTarget(for key:String) -> StepFeedback.Target? {
+    guard actual==key, device==key, let screenOptIn else{return nil}
+    return StepFeedback.target(enabled:screenOptIn,awake:Self.screenAvailable,
+      idle:Self.idleSeconds,limit:TimeInterval(ProfileDay.idleLimit*60))
+  }
+
   private func breakScreenUse() {
     idleCheck?.invalidate();idleCheck=nil
     guard let store,actual==device,let f=try? store.facts(),f.mac else{return}
@@ -98,7 +107,7 @@ import Foundation
     clock?.invalidate();clock=nil;forecast?.cancel();forecast=nil
     idleCheck?.invalidate();idleCheck=nil
     endWeatherLocation();endLocations();analyst.reset();analyst.onState=nil
-    store=nil;device=nil;model=nil
+    screenOptIn=nil;store=nil;device=nil;model=nil
   }
   private var actual:String? {
     guard let model,!model.preview,!model.isMaintainingLocalStorage,!model.isClearingReadingHistory
@@ -131,6 +140,7 @@ import Foundation
   func refresh(force:Bool=false) {
     let key=actual
     if key != device {
+      screenOptIn=nil
       idleCheck?.invalidate();idleCheck=nil
       endWeatherLocation();endLocations();analyst.reset()
       request=UUID();forecast?.cancel();forecast=nil;store=nil;device=key
@@ -146,6 +156,8 @@ import Foundation
       }
       guard let store else{return}
       let saved=try store.facts()
+      if screenOptIn != saved.mac { model?.bandMotion.clearCue() }
+      screenOptIn=saved.mac
       if force {notice=""}
       if saved.mac {checkIdle(key)} else {idleCheck?.invalidate();idleCheck=nil}
       let plan=saved.calendar && (force || now.timeIntervalSince(lastCalendar)>900)

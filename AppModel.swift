@@ -539,7 +539,8 @@ final class AppModel: ObservableObject {
            let id=bluetooth.bandArchiveID,let since=bluetooth.connectedSince,sample.timestamp>=since {
             if sample.kind == .steps, bluetooth.isConnected, bluetooth.pairedBandID == id {
                 bandMotion.observe(sample.value, date:sample.timestamp, device:id,
-                                   now:Date(), connectedSince:since)
+                                   now:Date(), connectedSince:since,
+                                   target:ProfileSources.shared.stepTarget(for:id))
             }
             resumeBattery(device:id,since:since,hasFresh:sample.kind == .bodyBattery)
             panelTrail.record(sample.kind.rawValue,value:sample.value,at:sample.timestamp,device:id)

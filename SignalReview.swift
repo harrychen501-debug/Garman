@@ -37,8 +37,11 @@ struct SignalReview:Sendable {
       }
       if rapidBursts {info.append("计步器连续快速增加，重复手部动作也可能被计步。先问本人在做什么，不断言走路、跑步或运动量。")}
       else if let steps {info.append("相近时段内两次步数读数相差 \(steps) 步。")}
-      else if let burst=stepBurst,burst>=12 {info.append("这段时间有一小段走动，至少增加了 \(burst) 步。没有连续步数。")}
+      else if let burst=stepBurst,burst>=12 {info.append("计步器分几次增加了至少 \(burst) 步，期间有缺测。")}
       else {info.append("这几分钟缺少可比的步数，不推断静止或运动。")}
+      if !rapidBursts && moving {
+        info.append("手部动作也可能增加计数。如果同期在用电脑，先保留动作原因，不根据步数判定走路或跑步。")
+      }
       return info.joined(separator:"\n")
     }
   }
@@ -125,10 +128,15 @@ struct SignalReview:Sendable {
   }
   private func rapidBursts(_ minute:Int)->Bool {
     let span=(minute-3..<minute).flatMap{Array(bins[.steps]?[$0] ?? [:])}.sorted{$0.key<$1.key}
-    var motion=StepFeedback()
-    for (at,value) in span {
-      motion.observe(value,date:at,device:"live",now:at)
-      if motion.handAt != nil {return true}
+    // A cadence clue for an optional question, never the animation target.
+    // A hand highlight at a Mac is not a wrist-gesture measurement.
+    var prior:(count:Double,seconds:Double)?
+    for (a,b) in zip(span,span.dropFirst()) {
+      let gap=b.key.timeIntervalSince(a.key),d=b.value-a.value
+      guard (1.2...3.4).contains(gap),(6...10).contains(d),
+            Calendar.current.isDate(a.key,inSameDayAs:b.key) else {prior=nil;continue}
+      if let prior,prior.count+d>=13,(prior.count+d)/(prior.seconds+gap)>=3 {return true}
+      prior=(d,gap)
     }
     return false
   }
@@ -238,7 +246,9 @@ struct ActivityTrace: Codable, Equatable, Sendable {
   var change: String {
     pulseRose ? (stressRose ? "心率和压力一起升高":"心率比之前快") : "压力持续升高"
   }
+  var counterDuringMacUse:Bool {screen == true && (motion == .moving || motion == .brisk || motion == .wrist)}
   var detail: String {
+    if counterDuringMacUse {return "用电脑时手环也记到了步数"}
     if motion == .wrist { return "手环连续记录到快速动作" }
     if motion == .brisk { return "步数增加得快" }
     if motion == .moving { return "步数也在增加" }
@@ -306,6 +316,9 @@ struct ActivityTrace: Codable, Equatable, Sendable {
       let recall=match.count==1 ? "上回这样时你在"+match.name+"，刚才也是吗？"
         : "这和你"+match.name+"时很像，刚才也是吗？"
       return .init(trace:self,guess:match.name,text:prefix+recall)
+    }
+    if counterDuringMacUse {
+      return .init(trace:self,guess:nil,text:prefix+"刚才在做什么？")
     }
     let guess:String?
     switch motion {
