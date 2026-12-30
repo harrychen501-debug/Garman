@@ -385,6 +385,14 @@ extension InstrumentDemo {
     for (key,score) in [("sleepScore",87.0),("sleepQuality",86.0),("sleepRecovery",89.0),("nightHRV",51.0),("sleepStress",15.0),("dayRestingHR",54.0),("sleepNeed",480.0)] {
       book.add(key,at:wake,value:score,recovered:true)
     }
+    // Complete the final wake date in this synthetic, fully populated demo.
+    let details:[(String,Double)]=[
+      ("awakenings",1),("disruptionSeverity",1),("skinDelta",-0.18),("highHRV",64),
+      ("weeklyHRV",(recentHRV.suffix(6).reduce(0,+)+51)/7),("hrvStatus",4),
+      ("restingHR",((recentHeart.suffix(6).reduce(0,+)+54)/7).rounded())]
+    for (key,value) in details {book.add(key,at:wake,value:value,recovered:true)}
+    let nap=today.addingTimeInterval(540*60)
+    book.add(BandNap(start:nap,end:nap.addingTimeInterval(14*60),updated:nap.addingTimeInterval(15*60),deleted:false,source:0))
     for minute in 0...455 {
       let time=today.addingTimeInterval(Double(minute*60))
       let phase=minute % 93

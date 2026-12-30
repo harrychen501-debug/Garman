@@ -141,6 +141,10 @@ struct FitnessTrend: Sendable {
 }
 
 struct FitnessHistory: Sendable {
+  static func nightlyMedian(_ points: [Double]) -> Double? {
+    points.count >= 30 ? PersonalBaseline.quantile(points, 0.5) : nil
+  }
+
   let zone: TimeZone
   let start: Date
   let end: Date
@@ -239,11 +243,8 @@ struct FitnessHistory: Sendable {
     let nights = days.enumerated().map { i, day in
       RecoveryContext.night(endingOn: day, previous: i == 0 ? book.day(57) : days[i - 1])
     }
-    func nightlyMedian(_ points: [Double]) -> Double? {
-      points.count >= 30 ? PersonalBaseline.quantile(points, 0.5) : nil
-    }
-    add(.nightPulse, "睡眠心率", "次/分", "按明确睡眠标记的同分钟心率取中位数。", nights.map { nightlyMedian($0.pulse) })
-    add(.breathing, "睡眠呼吸", "次/分", "按明确睡眠标记的同分钟呼吸取中位数。", nights.map { nightlyMedian($0.breathing) })
+    add(.nightPulse, "睡眠心率", "次/分", "按明确睡眠标记的同分钟心率取中位数。", nights.map { Self.nightlyMedian($0.pulse) })
+    add(.breathing, "睡眠呼吸", "次/分", "按明确睡眠标记的同分钟呼吸取中位数。", nights.map { Self.nightlyMedian($0.breathing) })
     add(.temperature, "夜间皮温偏差", "°C", "相对于手环基线。", days.map { $0.last["skinDelta"]?.value })
     let energy = days.map { day in Self.energyEndpoints(day).map { $0.start - $0.end } }
     add(.energy, "电量消耗", "点", "09时减18时，端点容差10分钟，负数为净增加。", energy)

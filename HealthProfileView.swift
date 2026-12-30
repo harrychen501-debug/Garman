@@ -398,7 +398,7 @@ import SwiftUI
         }
         personal(h)
         usual
-        if let timing=h.timing {Text(timing).help("近 28 天至少 7 晚有连续睡眠分期，分别取首末记录时间的中位数。")}
+        if let timing=h.timing {Text(timing).help("近 28 天至少 7 晚有连续睡眠阶段，分别取首末记录时间的中位数。")}
         if let movement=h.activity {Text(movement).lineSpacing(4).fixedSize(horizontal:false,vertical:true)}
         if h.warning {subtle("有部分本机记录未能读到。")}
         if h.memory && content.request.factsRevision==request.factsRevision {habits(h)}

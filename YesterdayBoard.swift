@@ -1,6 +1,6 @@
 import Foundation
 
-/// All rows share the same two time axes. A daily value is never stretched
+/// Each block shares its own date axis. A daily value is never stretched
 /// into 24 hours of invented observations. The view has no selectable charts.
 struct YesterdayBoard: Sendable {
   static let footerHeight = 25
@@ -122,6 +122,142 @@ struct YesterdayBoard: Sendable {
     static let text=10, number=12, unit=10
   }
 
+  /// Draw one sleep episode. The scale, hover regions and the duration card
+  /// share the exact endpoints. Awake and unknown time stay on the clock.
+  private static func sleepTimeline(_ night:RecoveryContext.Night, measures:SleepMeasures,
+      zone:TimeZone, batteryOnly:Bool, grid:inout Instrument, x:Int, y:Int, width:Int) -> Spot? {
+    guard let start=measures.start, let end=measures.end, end>start, width>1 else{return nil}
+    let seconds=end.timeIntervalSince(start)
+    var calendar=Calendar(identifier:.gregorian)
+    calendar.timeZone=zone
+    let clock=DateFormatter()
+    clock.locale=Locale(identifier:"en_US_POSIX")
+    clock.calendar=calendar
+    clock.timeZone=zone
+    clock.dateFormat="HH:mm"
+    let changed=zone.secondsFromGMT(for:start) != zone.secondsFromGMT(for:end)
+    let moment=DateFormatter()
+    moment.locale=clock.locale
+    moment.calendar=calendar
+    moment.timeZone=zone
+    moment.dateFormat=changed ? "MM/dd HH:mm Z":"MM/dd HH:mm"
+    func position(_ date:Date)->Int {
+      min(width-1,max(0,Int((date.timeIntervalSince(start)*Double(width-1)/seconds).rounded())))
+    }
+    // Labels start/end flush with the other plots. Interior marks land on
+    // local wall-clock boundaries, but spacing always uses elapsed seconds.
+    let left=clock.string(from:start),right=clock.string(from:end)
+    let last=width-Instrument.inkWidth(right,TypeSize.text)
+    var next=Instrument.inkWidth(left,TypeSize.text)+5
+    func tick(_ title:String, at column:Int, label:Int) {
+      grid.leading(title,x+label,y-11,10,TypeSize.text)
+      grid.dot(x+column,y+16,14)
+      grid.dot(x+column,y+17,14)
+    }
+    tick(left,at:0,label:0)
+    tick(right,at:width-1,label:last)
+    let step=[1,2,5,10,15,30,60,120,180,240,360,720].first{Double($0*60)*5>=seconds} ?? 1440
+    let minute=calendar.dateInterval(of:.minute,for:start)?.start ?? start
+    var used:Set<String>=[left,right]
+    var t=minute.addingTimeInterval(60)
+    while t<end {
+      let parts=calendar.dateComponents([.hour,.minute],from:t)
+      if ((parts.hour ?? 0)*60+(parts.minute ?? 0)) % step == 0 {
+        let label=clock.string(from:t)
+        let size=Instrument.inkWidth(label,TypeSize.text)
+        let col=position(t),origin=col-size/2
+        if origin>=next && origin+size+5<=last && used.insert(label).inserted {
+          tick(label,at:col,label:origin)
+          next=origin+size+5
+        }
+      }
+      t=t.addingTimeInterval(60)
+    }
+    let missing=batteryOnly ? "无电量记录":"未测到睡眠阶段"
+    var labels=(0..<width).map {
+      moment.string(from:start.addingTimeInterval(Double($0)*seconds/Double(width-1)))+"   "+missing
+    }
+    if batteryOnly {
+      for r in measures.points["bodyBattery"] ?? [] {
+        let col=position(r.date)
+        grid.dot(x+col,y+14-min(12,max(0,Int((r.value*0.12).rounded()))),11)
+        labels[col]=moment.string(from:r.date)+"   身体电量 "+DayReview.number(r.value)+"%"
+      }
+    } else {
+      // The band sends intervals in a sleep file, but older archives only
+      // have minute samples. Join adjacent minutes only, never bridge a gap.
+      var parts=[RecordedSleep.Segment]()
+      if let record=night.record {
+        parts=record.segments
+      } else {
+        let samples=night.stages.filter{$0.date>=start && $0.date<=end}.sorted{$0.date<$1.date}
+        for (a,b) in zip(samples,samples.dropFirst()) {
+          let level=Int(a.value)
+          let until=b.date.timeIntervalSince(a.date)<=90 ? b.date : a.date
+          if let last=parts.last,last.end==a.date,last.level==level {
+            parts[parts.count-1] = .init(start:last.start,end:until,level:level)
+          } else {
+            parts.append(.init(start:a.date,end:until,level:level))
+          }
+        }
+      }
+      // Round shared boundaries once. Preserve short awakenings if there
+      // are enough columns, without cumulatively shifting later boundaries.
+      func edge(_ stamp:Date)->Int {
+        Int((stamp.timeIntervalSince(start)*Double(width)/seconds).rounded())
+      }
+      var cursor=0
+      for (i,part) in parts.enumerated() where (0...4).contains(part.level) {
+        let a=max(start,part.start),b=min(end,part.end)
+        guard a<=b,a<end else{continue}
+        let remaining=parts.count-i
+        let fits=parts.count<=width
+        let reserve=fits ? remaining-1:0
+        let first=max(cursor,fits ? min(width-reserve-1,edge(a)):edge(a))
+        let limit=min(width-reserve,max(first+(fits ? 1:0),edge(b)))
+        guard limit>first else{continue}
+        let range=moment.string(from:a)+(b>a ? "–"+(changed ? moment:clock).string(from:b):"")
+        let level=part.level
+        let text=range+"   "+[missing,"清醒","浅睡","深睡","快速眼动"][level]
+        for col in first..<limit {
+          if level != 0 {
+            grid.dot(x+col,y+3+[0,0,2,3,1][level]*3,[0,11,5,4,15][level])
+          }
+          labels[col]=text
+        }
+        cursor=limit
+      }
+    }
+    return Spot(x:x,y:y,w:width,h:19,texts:labels)
+  }
+
+  // A run of awake samples on the chart, a reported awakening (346/11)
+  // and an overnight severity (471/0) are three independent observations.
+  private static func interruptionHelp(_ night:RecoveryContext.Night, day:DayReview, metric:String)->String? {
+    guard metric=="睡眠中断" || metric=="醒来次数" else{return nil}
+    let severity=DayReview.disruption(day.last["disruptionSeverity"]?.value)
+    let summary=severity.map{"手环给的中断程度为"+$0+"。"} ?? "手环没给中断等级。"
+    guard let bounds=night.bounds,let totals=night.stageMinutes else {
+      return metric=="睡眠中断" && severity==nil ? summary+"等级和醒来次数分别记录。":nil
+    }
+    let levels:[Int]
+    if let record=night.record {
+      levels=record.segments.map{$0.level}
+    } else {
+      levels=night.stages.filter{$0.date>=bounds.start && $0.date<bounds.end}
+        .sorted{$0.date<$1.date}.map{Int($0.value)}
+    }
+    let runs=levels.indices.filter{levels[$0]==1 && ($0==0 || levels[$0-1] != 1)}.count
+    guard runs>0 else{return metric=="睡眠中断" ? summary+"图上没有标出清醒时段。":nil}
+    let segments=String(runs)+"段清醒"
+    if metric=="醒来次数" {
+      guard let v=day.last["awakenings"]?.value else{return "手环没给醒来次数。图上有"+segments+"。"}
+      return "手环统计醒来"+DayReview.number(v)+"次，图上有"+segments+"。"
+    }
+    let duration=totals.awake>0 ? String(totals.awake)+"分钟":"不到1分钟"
+    return summary+"图上有"+segments+"，共"+duration+"。"
+  }
+
   private struct SleepHighlight {
     let name:String, icon:[Int], ink:Int, value:String, unit:String, caption:String, hint:String
     init(_ name:String,_ icon:[Int],_ ink:Int,_ value:String,_ unit:String,_ caption:String,_ help:String?=nil) {
@@ -173,17 +309,6 @@ struct YesterdayBoard: Sendable {
     clock.calendar = Calendar(identifier: .gregorian)
     clock.timeZone = day.window.zone
     clock.dateFormat = day.window.minutes == 1440 ? "HH:mm" : "HH:mm Z"
-    let recovery = days.map { $0.last["sleepRecovery"]?.value }
-    // Match the overnight battery and REM readings by wake date. The
-    // device's REM assessment has no role in estimating elapsed time.
-    let nights=days.enumerated().map { i,d in
-      let night=RecoveryContext.night(endingOn:d,previous:i==0 ? archive.day(57):days[i-1])
-      let stages=night.stageMinutes
-      return (levels:night.chargeEndpoints,rem:stages.map{Double($0.rem)},deep:stages.map{Double($0.deep)})
-    }
-    let sleepLevels=nights.map{$0.levels}
-    let charge = sleepLevels.map { $0.map { $0.end - $0.start } }
-    let quality = days.map { $0.last["sleepQuality"]?.value }
     let enabled = Instrument.optionalMetrics.filter { i in
       extra.contains(i) || days.contains { $0.last[Instrument.ids[i]] != nil }
     }
@@ -230,6 +355,38 @@ struct YesterdayBoard: Sendable {
     let observedTitle=fallback.map{$0.title+"  "+$0.interval.period(today.window.zone)}
     let sleepTitle = recorded.map { "睡眠记录  " + $0 } ?? observedTitle ?? ("睡眠  " + date + "  时段未收到")
     let stats=SleepMeasures(current:today,previous:eve,night:night,fallback:fallback)
+    // Activity ends yesterday. Both sleep blocks end on the wake date shown
+    // above, even before we have a second night. Use one date axis for values,
+    // column positions, labels and hovers. Do not move missing values forward.
+    let hasNight=recorded != nil || fallback != nil ||
+      ["sleepScore","sleepQuality","sleepRecovery","nightHRV","sleepStress","awakenings"].contains{today.last[$0] != nil}
+    let wakeOffset=offset>0 || hasNight ? offset:1
+    let sleepDays=(wakeOffset..<(wakeOffset+56)).reversed().map{archive.day($0)}
+    let wakeLabels=sleepDays.map{dates.string(from:$0.window.start)}
+    let nights=sleepDays.enumerated().map { i,d in
+      let previous=i==0 ? archive.day(wakeOffset+56):sleepDays[i-1]
+      let latest=d.window.start==today.window.start
+      let item=latest ? night:RecoveryContext.night(endingOn:d,previous:previous)
+      var manual:SleepEvidence?
+      if !latest && !d.hasSleep && d.last["sleepScore"]==nil && !archive.confirmedSleep.isEmpty {
+        let key=ProfileFacts.key(d.window.start,zone:archive.zone)
+        if !archive.dismissedSleep.contains(key),let saved=archive.confirmedSleep[key],
+           let check=SleepEvidence.find(d,previous:previous,manual:saved,now:archive.now),check.confirmed {
+          manual=check
+        }
+      }
+      let measurements=latest ? stats:SleepMeasures(current:d,previous:previous,night:item,fallback:manual)
+      let stages=item.stageMinutes
+      // A sparse archive can contain enough coincident samples for the trend
+      // even when coverage is insufficient for a full-night analysis.
+      let pulse=measurements.pulse ?? FitnessHistory.nightlyMedian(item.pulse)
+      let breath=measurements.breathing ?? FitnessHistory.nightlyMedian(item.breathing)
+      return (levels:measurements.levels,rem:stages.map{Double($0.rem)},deep:stages.map{Double($0.deep)},
+              pulse:pulse,breathing:breath,pressure:measurements.pressure)
+    }
+    func sleepField(_ key:String)->[Double?] {sleepDays.map{$0.last[key]?.value}}
+    let sleepLevels=nights.map{$0.levels}
+    let charge=sleepLevels.map{$0.map{$0.end-$0.start}}
     let findings=stats.findings(day:today,previous:eve,night:night,history:Array(days.dropLast(offset)),confirmed:fallback?.confirmed != false)
     sleepLines=offset>0 ? findings.map{date+"  "+$0}:findings
     grid.dateRail(day.window,yesterday:true,mode:notice,centerTitle:sleepLines.isEmpty ? sleepTitle:"")
@@ -264,8 +421,9 @@ struct YesterdayBoard: Sendable {
     }
     func spark(
       _ name: String, _ values: [Double?], unit: String, decimals: Int, color: Int, x: Int, y: Int,
-      width: Int, height: Int = 19
+      width: Int, height: Int = 19, wake:Bool
     ) {
+      let axis=wake ? wakeLabels:labels
       let valid = values.compactMap { $0 }
       guard let lo = valid.min(), let hi = valid.max() else { return }
       let spread = max(hi - lo, decimals == 2 ? 0.2 : decimals == 1 ? 0.5 : 1)
@@ -293,9 +451,14 @@ struct YesterdayBoard: Sendable {
           if let levels {
             reading = batteryLevel(levels.start) + " → " + batteryLevel(levels.end) + "  " + reading
           }
-          tooltip.append(labels[i] + "   " + detail + "   " + reading)
+          if name=="小睡时间",let nap=sleepDays[i].naps.first,let end=nap.end {
+            let stamp=sleepDays[i].window
+            let more=sleepDays[i].naps.count>1 ? " 等"+String(sleepDays[i].naps.count)+"次":" "+nap.sourceLabel
+            reading+="  "+stamp.display(nap.start,format:"HH:mm")+"–"+stamp.display(end,format:"HH:mm")+more
+          }
+          tooltip.append(axis[i] + "   " + detail + "   " + reading)
         } else {
-          tooltip.append(labels[i] + "   " + detail + "   缺测")
+          tooltip.append(axis[i] + "   " + detail + "   缺测")
         }
       }
       zones.append(Spot(x: x, y: y, w: width, h: height, texts: tooltip))
@@ -360,7 +523,6 @@ struct YesterdayBoard: Sendable {
     let workout = Self.workoutStart + added
     let scoreY = Self.scoreStart+added-extraNight
     let nameX = 14, numberX = wide ? 90:82
-    let scores = field("sleepScore")
     let sleepScore = today.last["sleepScore"]?.value
     let levels = recorded == nil ? fallback?.levels : night.chargeEndpoints
     let gain = formatted("睡眠电量",levels.map { $0.end - $0.start },1)
@@ -368,8 +530,7 @@ struct YesterdayBoard: Sendable {
       grid.icon(icon, x, y + 1, ink)
       grid.leading(name, x + 13, y, 9,TypeSize.text)
     }
-    // One sleep period, one score, one energy change. The dated 56-day
-    // comparison still uses completed days, without borrowing their values.
+    // One sleep period, one score and one energy change share the same bounds.
     let timeRange:String = {
       if let span=fallback?.interval {
         return clock.string(from:span.start)+"–"+clock.string(from:span.end)
@@ -408,13 +569,13 @@ struct YesterdayBoard: Sendable {
       if recorded != nil,let stages=night.stageMinutes {
         let length=Self.duration(stages.asleep)
         let awake="清醒"+String(stages.awake)+"分钟"
-        let gap=stages.unknown>0 ? "，另有"+String(stages.unknown)+"分钟未测到分期":""
+        let gap=stages.unknown>0 ? "，另有"+String(stages.unknown)+"分钟未测到睡眠阶段":""
         let elapsed=night.bounds.map{ProfileDay.duration(Int(($0.end.timeIntervalSince($0.start)/60).rounded())).replacingOccurrences(of:" ",with:"")} ?? ""
         let note="整段"+elapsed+"，其中"+awake+gap+"。只合计浅睡、深睡和快速眼动。"
         highlights.append(SleepHighlight("睡眠时长",bed,15,length,"",timeRange,note))
         access.append("睡眠时长 "+length+" "+timeRange+"  "+awake+gap)
       } else if night.record != nil {
-        highlights.append(SleepHighlight("睡眠时长",bed,15,"--","",timeRange,"手环已给出起止时间，睡眠分期还不完整。"))
+        highlights.append(SleepHighlight("睡眠时长",bed,15,"--","",timeRange,"手环已给出起止时间，睡眠阶段还不完整。"))
         access.append("睡眠时长 -- "+timeRange)
       }
       if let stress=stats.pressure {
@@ -468,84 +629,14 @@ struct YesterdayBoard: Sendable {
         regions.append(Hint(x:rightMetric,y:68,w:157+more/2,h:44,name:energyName,text:memo))
       }
     }
-    let phaseName=fallback==nil ? "睡眠分期":"电量走势"
+    let phaseName=fallback==nil ? "睡眠阶段":"电量走势"
     metricTitle(phaseName,fallback==nil ? moon:icons[4],14,scoreY+4,fallback==nil ? 7:11)
-    if fallback==nil {help("睡眠分期",14,scoreY,lineX-18,19)}
-    else {regions.append(Hint(x:14,y:scoreY,w:lineX-18,h:19,name:phaseName,text:"只画手环测到的电量。横轴从入睡前的中午到醒来当天中午。"))}
+    help(phaseName,14,scoreY,lineX-18,19,note:fallback==nil ? nil:"按这一觉的起止时间，只画手环实际测得的电量。")
     access.append(phaseName)
-    // Local noon to local noon keeps the two sides of midnight together,
-    // including on 23/25-hour days. Never draw a line through absent stages.
-    var calendar = Calendar(identifier:.gregorian)
-    calendar.timeZone = today.window.zone
-    func noon(_ window: ReviewWindow) -> Date {
-      calendar.date(bySettingHour:12,minute:0,second:0,of:window.start) ?? window.start
+    if let timeline=Self.sleepTimeline(night,measures:stats,zone:today.window.zone,
+          batteryOnly:fallback != nil,grid:&grid,x:lineX,y:scoreY,width:lineW) {
+      zones.append(timeline)
     }
-    let left=noon(eve.window), rightEdge=noon(today.window)
-    let length=rightEdge.timeIntervalSince(left)
-    func position(_ stamp: Date) -> Int {
-      Int(floor(stamp.timeIntervalSince(left)*Double(lineW)/length))
-    }
-    let evening=calendar.date(bySettingHour:18,minute:0,second:0,of:eve.window.start) ?? left
-    let dawn=calendar.date(bySettingHour:6,minute:0,second:0,of:today.window.start) ?? rightEdge
-    for (i,stamp) in [left,evening,today.window.start,dawn,rightEdge].enumerated() {
-      let x=lineX+min(lineW-1,max(0,position(stamp)))
-      grid.center(["12","18","00","06","12"][i],x+(i == 0 ? 5 : i == 4 ? -5 : 0),scoreY-11,10,TypeSize.text)
-      grid.dot(x,scoreY+16,14)
-      grid.dot(x,scoreY+17,14)
-    }
-    let moment=DateFormatter()
-    moment.locale=Locale(identifier:"en_US_POSIX"); moment.calendar=calendar
-    moment.timeZone=today.window.zone
-    moment.dateFormat = eve.window.minutes == 1440 && today.window.minutes == 1440 ? "MM/dd HH:mm" : "MM/dd HH:mm Z"
-    var stageText=(0..<lineW).map {
-      moment.string(from:left.addingTimeInterval((Double($0)+0.5)*length/Double(lineW))) + "   无睡眠记录"
-    }
-    if let item=fallback {
-      let points=[eve,today].flatMap{$0.track("bodyBattery").points.values}.filter{
-        $0.date>=item.interval.start && $0.date<=item.interval.end
-      }.sorted{$0.date<$1.date}
-      stageText=stageText.map{$0.replacingOccurrences(of:"无睡眠记录",with:"")}
-      for r in points {
-        let x=position(r.date)
-        if x>=0 && x<lineW {
-          grid.dot(lineX+x,scoreY+14-min(12,max(0,Int((r.value*0.12).rounded()))),11)
-          stageText[x]=moment.string(from:r.date)+"   身体电量 "+DayReview.number(r.value)+"%"
-        }
-      }
-    }
-    var stages=[Int:DayReview.Reading]()
-    if let record=night.record {
-      for x in 0..<lineW {
-        let center=left.addingTimeInterval((Double(x)+0.5)*length/Double(lineW))
-        guard let level=record.level(at:center) else{continue}
-        if level==0 {
-          stageText[x]=moment.string(from:center)+"   未测到分期"
-        } else {
-          stages[x] = .init(date:center,value:Double(level),recovered:true)
-        }
-      }
-    }
-    for r in night.stages {
-      let x=position(r.date)
-      guard (0..<lineW).contains(x), (stages[x]?.date ?? .distantPast) < r.date else { continue }
-      stages[x]=r
-    }
-    for (x,r) in stages {
-      let value=Int(r.value)
-      grid.dot(lineX+x,scoreY+3+[0,0,2,3,1][value]*3,[0,11,5,4,15][value])
-      stageText[x]=moment.string(from:r.date)+"   "+["","清醒","浅睡","深睡","快速眼动"][value]
-    }
-    for nap in eve.naps + today.naps {
-      guard let end=nap.end, end > left, nap.start < rightEdge else { continue }
-      let first=max(0,position(nap.start))
-      let stop=min(lineW,max(first+1,Int(ceil(end.timeIntervalSince(left)*Double(lineW)/length))))
-      guard first < stop else { continue }
-      for x in first..<stop where stages[x] == nil {
-        grid.dot(lineX+x,scoreY+13,11)
-        stageText[x]=moment.string(from:nap.start)+"–"+clock.string(from:end)+"   小睡   "+nap.sourceLabel
-      }
-    }
-    zones.append(Spot(x:lineX,y:scoreY,w:lineW,h:19,texts:stageText))
 
     let ids = Instrument.visible + enabled
     func heading(_ name: String, _ row: Int) {
@@ -711,7 +802,7 @@ struct YesterdayBoard: Sendable {
       let note:[String:String]=[
         "睡眠心率":"上方睡眠时段内每分钟心率的中位数。",
         "睡眠呼吸":"上方睡眠时段内每分钟呼吸次数的中位数。",
-        "睡眠压力":"上方睡眠时段内身体压力的中位数。"]
+        "睡眠压力":stats.pressureHelp]
       help(name, x, y, third-6, 20, note:note[name])
     }
     grid.rule(149+added-extraNight)
@@ -725,8 +816,8 @@ struct YesterdayBoard: Sendable {
     if wide || !hasQuality {
       let vitals:[(String,[Int],Int,Double?,String,Int)]=[
         ("静息心率",icons[0],8,today.last["dayRestingHR"]?.value,"bpm",0),
-        ("睡眠心率",icons[0],8,stats.pulse,"bpm",0),
-        ("睡眠呼吸",icons[1],7,stats.breathing,"brpm",1)]
+        ("睡眠心率",icons[0],8,stats.pulse ?? FitnessHistory.nightlyMedian(night.pulse),"bpm",0),
+        ("睡眠呼吸",icons[1],7,stats.breathing ?? FitnessHistory.nightlyMedian(night.breathing),"brpm",1)]
       for (i,r) in vitals.enumerated() {
         let value=DayReview.number(r.3,decimals:r.5)
         compact(r.0,r.1,r.2,14+third*i,153+added,value,r.4)
@@ -738,18 +829,18 @@ struct YesterdayBoard: Sendable {
       compact("夜间HRV",icons[2],15,14+third*2,153+added,DayReview.number(today.last["nightHRV"]?.value,decimals:1),"ms")
     }
     let sleepRows: [Detail] = [
-      ("睡眠总分", "%", 0, scores), ("睡眠电量", "%", 1, charge),
-      ("睡眠质量", "%", 0, quality), ("睡眠恢复", "%", 0, recovery),
-      ("睡眠需求", "", 0, field("sleepNeed")), ("小睡时间", "min", 0, days.map(napMinutes)),
-      ("睡眠中断", "", 0, field("disruptionSeverity")), ("醒来次数", "次", 0, field("awakenings")),
+      ("睡眠总分", "%", 0, sleepField("sleepScore")), ("睡眠电量", "%", 1, charge),
+      ("睡眠质量", "%", 0, sleepField("sleepQuality")), ("睡眠恢复", "%", 0, sleepField("sleepRecovery")),
+      ("睡眠需求", "", 0, sleepField("sleepNeed")), ("小睡时间", "min", 0, sleepDays.map(napMinutes)),
+      ("睡眠中断", "", 0, sleepField("disruptionSeverity")), ("醒来次数", "次", 0, sleepField("awakenings")),
       ("深睡时长", "", 0, nights.map{$0.deep}), ("快速眼动", "", 0, nights.map{$0.rem}),
     ]
     let nightRows: [Detail] = [
-      ("夜间HRV", "ms", 1, field("nightHRV")), ("静息心率", "bpm", 0, field("dayRestingHR")),
-      ("睡眠心率", "bpm", 0, source(.nightPulse)), ("睡眠呼吸", "brpm", 1, source(.breathing)),
-      ("睡眠压力", "%", 1, field("sleepStress")), ("皮温偏差", "°C", 2, field("skinDelta")),
-      ("7日HRV", "ms", 1, field("weeklyHRV")), ("最高HRV", "ms", 1, field("highHRV")),
-      ("HRV状态", "", 0, field("hrvStatus")), ("7天静息", "bpm", 0, field("restingHR")),
+      ("夜间HRV", "ms", 1, sleepField("nightHRV")), ("静息心率", "bpm", 0, sleepField("dayRestingHR")),
+      ("睡眠心率", "bpm", 0, nights.map{$0.pulse}), ("睡眠呼吸", "brpm", 1, nights.map{$0.breathing}),
+      ("睡眠压力", "%", 1, nights.map{$0.pressure}), ("皮温偏差", "°C", 2, sleepField("skinDelta")),
+      ("7日HRV", "ms", 1, sleepField("weeklyHRV")), ("最高HRV", "ms", 1, sleepField("highHRV")),
+      ("HRV状态", "", 0, sleepField("hrvStatus")), ("7天静息", "bpm", 0, sleepField("restingHR")),
     ]
     let other: [Detail] = [
       ("电量消耗", "%", 0, source(.energy)), ("步行缓和", "bpm", 1, source(.drop)),
@@ -763,39 +854,45 @@ struct YesterdayBoard: Sendable {
     let fitness: [Detail] = [
       ("VO₂max", "mL/kg/min", 1, source(.vo2)), ("体能年龄", "yr", 0, source(.age)),
     ]
-    func detail(_ item: Detail, x: Int, y: Int, plot: Int, width: Int) {
+    let lastSleepDay=sleepDays[55]
+    let lastSleep=lastSleepDay.window.start==today.window.start ? night:
+      RecoveryContext.night(endingOn:lastSleepDay,previous:sleepDays[54])
+    func detail(_ item: Detail, x: Int, y: Int, plot: Int, width: Int, wake:Bool) {
       let (name, unit, digits, series) = item
       let value=formatted(name,series[55],digits)
       grid.leading(name,x,y+4,10,TypeSize.text)
-      help(name, x, y, plot - x - 1, pace)
+      let note=Self.interruptionHelp(lastSleep,day:lastSleepDay,metric:name)
+      help(name, x, y, plot - x - 1, pace, note:note)
       reading(value,unit,at:x+detailNumber,center:y+9,ink:name=="体能年龄" ? 11:9)
       access.append(name + " " + withUnit(value, unit))
       spark(name, series, unit: unit, decimals: digits, color: name == "体能年龄" ? 11 : 5,
-            x: plot, y: y, width: width, height: Self.detailPitch)
+            x: plot, y: y, width: width, height: Self.detailPitch, wake:wake)
     }
 
     var cursor = Self.activityEnd + added + dy + 2
-    func block(_ title: String, _ list: [Detail], wide: Bool = false) {
+    func block(_ title: String, _ list: [Detail], wide: Bool = false, wake:Bool=false) {
+      let stamp=wake ? wakeLabels[55]:"昨日"
+      let period=wake ? wakeLabels[0]+"–"+wakeLabels[55]:span
       grid.rule(cursor)
       grid.leading(title, 14, cursor + 4, 7, TypeSize.text)
-      grid.leading("昨日", 14+detailNumber, cursor + 4, 10, TypeSize.text)
+      grid.leading(stamp, 14+detailNumber, cursor + 4, 10, TypeSize.text)
       if !wide {
-        right(span, 5+pairWidth, cursor + 4, 7)
-        grid.leading("昨日", 14+pairWidth+detailNumber, cursor + 4, 10, TypeSize.text)
+        right(period, 5+pairWidth, cursor + 4, 7)
+        grid.leading(stamp, 14+pairWidth+detailNumber, cursor + 4, 10, TypeSize.text)
       }
-      right(span, columns-15, cursor + 4, 7)
+      right(period, columns-15, cursor + 4, 7)
       cursor += Self.sectionHeight
       for (j, item) in list.enumerated() {
         let x = wide ? 14 : 14 + (j % 2) * pairWidth
         let y = cursor + (wide ? j : j / 2) * pace
         let plot=wide ? lineX+12:x+detailPlot
         let single=wide
-        detail(item,x:x,y:y,plot:plot,width:single ? columns-15-plot:detailWidth)
+        detail(item,x:x,y:y,plot:plot,width:single ? columns-15-plot:detailWidth,wake:wake)
       }
       cursor += (wide ? list.count : (list.count + 1) / 2) * pace
     }
-    block("睡眠趋势", sleepRows)
-    block("夜间体征", nightRows)
+    block("睡眠趋势", sleepRows, wake:true)
+    block("夜间体征", nightRows, wake:true)
     block("体征与活动", dailyRows)
     block("恢复与体能", other)
     block("体能", fitness, wide: true)
@@ -824,7 +921,7 @@ extension Instrument {
     "睡眠质量": "睡得稳不稳，看睡眠阶段、心跳变化和夜里醒来情况。",
     "睡眠恢复": "睡着时身体有多放松，看夜里的压力和恢复。",
     "睡眠电量": "这一觉身体电量涨了多少。箭头表示升降。",
-    "睡眠分期": "从昨天中午到今天中午，按时间看夜间睡眠和小睡。",
+    "睡眠阶段": "从入睡画到醒来。线段越长，持续越久。空白处没测到。",
     "夜间HRV": "整晚心跳间隔的变化程度，单位是毫秒。",
     "实时心率": "手环最近一次测到的心率，每分钟心跳几次。",
     "平均心率": "每天有记录的每分钟心率取平均，包含活动和休息。",

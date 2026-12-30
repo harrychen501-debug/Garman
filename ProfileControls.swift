@@ -339,7 +339,7 @@ struct ProfileChoice:ButtonStyle {
           if edit({$0.confirmSleep(span,on:key,zone:zone,now:now)}){sleepStart=nil;sleepFinish=nil}
         }
       }
-      hint("按醒来那天保存。收到手环的完整分期后，优先显示手环记录。")
+      hint("按醒来那天保存。收到手环的完整阶段后，优先显示手环记录。")
     } else {
       HStack(spacing:8) {
         if let current {

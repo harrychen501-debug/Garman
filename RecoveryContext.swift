@@ -237,10 +237,10 @@ enum RecoveryContext {
     let latest = morning(book)
     // A dated score already appears once in the daily sleep fields below.
     if let interval = lastNight.recordedPeriod(in:today.window) {
-      output.append("同一觉的睡眠分期记录时间 " + interval + "。只写记录时段，中间可能有清醒。")
+      output.append("同一觉的睡眠阶段记录时间 " + interval + "。只写记录时段，中间可能有清醒。")
       if let duration=lastNight.stageMinutes {
-        let gap=duration.unknown>0 ? "，另有"+String(duration.unknown)+"分钟未测出分期，未计入睡眠或清醒":""
-        output.append("分期累计睡眠"+String(duration.asleep)+"分钟，深睡"+String(duration.deep)+"分钟，快速眼动"+String(duration.rem)+"分钟，中途清醒"+String(duration.awake)+"分钟"+gap+"。")
+        let gap=duration.unknown>0 ? "，另有"+String(duration.unknown)+"分钟未测出睡眠阶段，未计入睡眠或清醒":""
+        output.append("各阶段累计睡眠"+String(duration.asleep)+"分钟，深睡"+String(duration.deep)+"分钟，快速眼动"+String(duration.rem)+"分钟，中途清醒"+String(duration.awake)+"分钟"+gap+"。")
       }
     } else if let observed=book.observedSleep,observed.confirmed {
       output.append(observed.summary(book.zone))
@@ -274,13 +274,13 @@ enum RecoveryContext {
       summarize("睡眠标记时心率(次/分)", lastNight.pulse, pulse)
       summarize("睡眠标记时呼吸(次/分)", lastNight.breathing, breathing)
     } else {
-      output.append("未获得可用睡眠分期时间点。")
+      output.append("未获得可用睡眠阶段时间点。")
     }
     let yesterday = book.yesterday
     if let change = lastNight.charge {
       let kind=lastNight.measuredPower.map{ pair in
         "睡眠起止附近的身体电量变化（"+today.window.display(pair.start.date,format:"HH:mm")+"–"+today.window.display(pair.end.date,format:"HH:mm")+"）"
-      } ?? "睡眠分期内身体电量首尾15分钟中位数之差 "
+      } ?? "睡眠阶段内身体电量首尾15分钟中位数之差 "
       var detail=kind + DayReview.number(change, decimals: 1, signed: true) + "%。"
       if charge.fourWeeks.count >= 7, let typical = median(charge.fourWeeks, 0.5) {
         detail += "近28夜同口径中位数 " + DayReview.number(typical, decimals: 1, signed: true) + "%。"
