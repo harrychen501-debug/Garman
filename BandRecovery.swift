@@ -42,6 +42,24 @@ struct BandReadGate {
     }
 }
 
+/// A newly connected band may not have finished processing the night yet.
+/// Scope retries to the identified, visible board. Remember manual reads too.
+struct SleepReadGate {
+    private var last:(device:String,link:Date,stamp:Date)?
+    mutating func didRead(device:String,link:Date,at date:Date) {
+        last=(device,link,date)
+    }
+    mutating func take(device:String?,confirmed:String,link:Date?,at now:Date,
+                       waiting:Bool,ready:Bool,blocked:Bool)->Bool {
+        guard waiting,ready,!blocked,let link,let device,device==confirmed,
+              let unit=UInt32(device),unit>0 else{return false}
+        if let last,last.device==device,last.link==link,
+           (0..<300).contains(now.timeIntervalSince(last.stamp)) {return false}
+        didRead(device:device,link:link,at:now)
+        return true
+    }
+}
+
 @MainActor extension AppModel {
     func reloadBandArchive() {
         guard !preview, !isMaintainingLocalStorage, !isClearingReadingHistory,

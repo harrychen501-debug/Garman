@@ -255,6 +255,7 @@ private struct BandFITSummary {
     private(set) var recordedSessions = [DayReview.Activity]()
     private(set) var fitnessSamples=[FitnessSample]()
     private(set) var recordedNaps = [BandNap]()
+    private(set) var sleepRecords=[RecordedSleep]()
     private var fileNotes=[String]()
     // FIT 211.0 and 211.1 are independently optional. Track the newest
     // measurement of each field, including when the rows are out of order.
@@ -274,8 +275,7 @@ private struct BandFITSummary {
             return
         }
         if message==346 {
-            // Missing timestamps stay in the file detail only. Never assign a
-            // different message's time, the file date, or a future timestamp.
+            // Per-row dates stand alone. A verified FIT 49 frame is resolved at EOF.
             guard valid(t) || (t==0 && !collectReview) else {return}
             for item in SleepAssessment.fields {
                 guard let raw=row[item.number],let value=item.decoded(raw) else {continue}
@@ -559,6 +559,82 @@ private struct BandFITSummary {
         var developer = 0
     }
 
+    // A CIRQA FIT 49 frame stores the overnight start/stop separately
+    // from its untimed assessment. Never carry those markers across frames,
+    // or use a file creation, download or arbitrary preceding timestamp.
+    private struct SleepFrame {
+        var identified=false
+        var hasFileID=false
+        var sawBoundary=false
+        var creation:Int?
+        var start:Int?
+        var stop:Int?
+        var ambiguous=false
+        var scores=[Int:Int]()
+        var assessments=0
+        var changes=[(Int,Int)]()
+        var invalidChanges=false
+        mutating func observe(_ message:Int,_ row:[Int:Int],time:Int,definition:Definition,compressed:Bool) {
+            if message==0 {
+                guard !hasFileID else{ambiguous=true;return}
+                hasFileID=true
+                identified=row[0]==49 && definition.fields.contains{$0.id==0 && $0.base==0 && $0.length==1}
+                creation=row[4]
+                return
+            }
+            guard identified else{return}
+            switch message {
+            case 21 where row[0]==74:
+                sawBoundary=true
+                let validFields=definition.fields.filter{($0.id==0 || $0.id==1) && $0.base==0 && $0.length==1}
+                guard validFields.count==2,time>=0x10000000,
+                      compressed || definition.fields.contains(where:{$0.id==253 && $0.base==6 && $0.length==4})
+                else{ambiguous=true;return}
+                if row[1]==0,start==nil,stop==nil {start=time}
+                else if row[1]==1,stop==nil,start != nil {stop=time}
+                else {ambiguous=true}
+            case 346:
+                assessments+=1
+                // Explicit invalid/future stamps must not be repaired by association.
+                if time==0,!compressed,!definition.fields.contains(where:{$0.id==253}) {
+                    scores=row
+                }
+            case 275:
+                guard !invalidChanges,changes.count<86400,time>=0x10000000,
+                      let level=row[0],(0...4).contains(level),
+                      definition.fields.contains(where:{$0.id==0 && $0.base==0 && $0.length==1}),
+                      compressed || definition.fields.contains(where:{$0.id==253 && $0.base==6 && $0.length==4})
+                else {invalidChanges=true;return}
+                changes.append((time,level))
+            default:break
+            }
+        }
+        func resolve(cutoff:Int)->RecordedSleep? {
+            guard identified,!ambiguous,let start,let stop,start<stop,stop<=cutoff,stop-start<=86400 else{return nil}
+            func date(_ raw:Int)->Date {Date(timeIntervalSince1970:Double(raw)+631065600)}
+            var assessment=[String:Double]()
+            if assessments==1 {
+                for field in SleepAssessment.fields {
+                    if let raw=scores[field.number],let v=field.decoded(raw) {assessment[field.key]=v}
+                }
+            }
+            var parts=[RecordedSleep.Segment]()
+            // On the CIRQA the first level ends after START, and the final
+            // one ends exactly at STOP. Reject ambiguous/incomplete level
+            // streams independently of the session's own score and bounds.
+            if !invalidChanges,changes.last?.0==stop {
+                var edge=start
+                for (time,level) in changes {
+                    guard edge<time,time<=stop else{parts.removeAll();break}
+                    parts.append(.init(start:date(edge),end:date(time),level:level))
+                    edge=time
+                }
+            }
+            let revision=creation.flatMap{(stop...cutoff).contains($0) ? $0:nil} ?? stop
+            return .init(start:date(start),end:date(stop),revision:date(revision),segments:parts,assessment:assessment)
+        }
+    }
+
     // FIT compressed headers, monitoring short stamps and stress timestamps
     // use different clocks. Reset all anchors at each concatenated FIT header.
     private struct Clock {
@@ -608,6 +684,8 @@ private struct BandFITSummary {
             pos += header
             var defs = [Int:Definition]()
             var clock = Clock()
+            var sleep=SleepFrame()
+            let frameBegin=timed.count
             var row=[Int:Int]()
             var zones=[Double?]()
             while pos < end {
@@ -702,6 +780,9 @@ private struct BandFITSummary {
                 pos += def.developer
                 guard pos <= end else { return false }
                 let t = clock.resolve(def.message, row, compressed: compressed ? h & 31 : nil)
+                if def.message==0 || sleep.identified {
+                    sleep.observe(def.message,row,time:t,definition:def,compressed:compressed)
+                }
                 if def.message==103,type==32,t<=cutoff,
                    let entry=BandCalorieAudit.Reference(timestamp:t,local:row[0],rate:row[5],types:activities,distances:distances) {
                     calorieReferences.append(entry)
@@ -712,6 +793,19 @@ private struct BandFITSummary {
                 }
                 if window==nil || collectReview {reviewFields(def.message,row,at:t,zones:zones)}
                 accept(def.message, row, at: t)
+            }
+            if collectReview,sleep.sawBoundary {
+                // Even a damaged event pair must not turn its endpoints into
+                // legacy minute readings or leak a partial night across days.
+                let other=timed[frameBegin...].filter{$0.id != "stage"}
+                timed.replaceSubrange(frameBegin...,with:other)
+            }
+            if let record=sleep.resolve(cutoff:cutoff) {
+                if collectReview {
+                    sleepRecords.append(record)
+                } else if sleep.assessments==1,let end=sleep.stop,!record.assessment.isEmpty {
+                    reviewFields(346,sleep.scores,at:end,zones:[])
+                }
             }
             pos = end + 2
         }
@@ -746,6 +840,7 @@ extension ReviewArchive {
             for item in reader.timed {
                 add(item.id,at:item.date,value:item.value,recovered:true)
             }
+            for sleep in reader.sleepRecords {add(sleep)}
             for sample in reader.fitnessSamples {add(sample)}
             for session in reader.recordedSessions {add(session)}
             for nap in reader.recordedNaps {add(nap)}

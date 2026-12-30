@@ -210,6 +210,16 @@ final class AppModel: ObservableObject {
 
     private var beatMeter=LiveHRVStreams()
     private var bandReadGate=BandReadGate()
+    private var sleepReadGate=SleepReadGate()
+    @Published private(set) var bandFileRevision=0
+    func refreshPendingSleep(device:String,link:Date?,waiting:Bool,at date:Date) {
+        guard menuPresented,!preview,!isClearingReadingHistory,!updater.isInstalling,
+              !autoSync,bluetooth.bandArchiveID==device,bluetooth.connectedSince==link,
+              !hasActiveFileOperations,!manualFileSync,!fileSyncRequested,!recentSyncRequested else{return}
+        guard sleepReadGate.take(device:device,confirmed:watchUnitID,link:link,at:date,
+              waiting:waiting,ready:bluetooth.canReadBandFiles,blocked:bluetooth.profileBusy) else{return}
+        bluetooth.requestFileSync()
+    }
     func liveVariability(at now:Date)->LiveHRV.Display {
         guard !preview,!isMaintainingLocalStorage,!isClearingReadingHistory else {
             return .init(statusText:"实时 HRV 采集已暂停。")
@@ -269,6 +279,11 @@ final class AppModel: ObservableObject {
         bluetooth.onSyncFinished = { [weak self] success in
             guard let self else { return }
             self.manualFileSync = false
+            if let device=self.bluetooth.bandArchiveID,let link=self.bluetooth.connectedSince {
+                self.sleepReadGate.didRead(device:device,link:link,at:Date())
+                // A small directory transfer can finish between two view updates.
+                self.bandFileRevision &+= 1
+            }
             // Some files may be valid even if a subsequent transfer failed.
             self.reloadBandArchive()
             if !self.preview && success && self.cloudSyncEnabled && self.autoUpload {

@@ -190,8 +190,11 @@ struct YesterdayBoard: Sendable {
     // Preserve the last sleep through midnight until a newer night
     // arrives. Its wake date is kept separate from yesterday's activity.
     var offset=0
-    var fallback=archive.observedSleep
-    if archive.today.sleep.isEmpty && archive.today.last["sleepScore"]==nil && fallback==nil {
+    // A quiet stretch can also be awake time. Only a user-confirmed interval
+    // may stand in for a missing sleep file, and never override the band.
+    let observed=archive.observedSleep
+    var fallback=observed.flatMap{$0.confirmed ? $0:nil}
+    if !archive.today.hasSleep && archive.today.last["sleepScore"]==nil && observed==nil {
       for age in 1...7 {
         let candidate=archive.day(age),before=archive.day(age+1)
         let id=ProfileFacts.key(candidate.window.start,zone:archive.zone)
@@ -371,14 +374,13 @@ struct YesterdayBoard: Sendable {
       if let span=fallback?.interval {
         return clock.string(from:span.start)+"–"+clock.string(from:span.end)
       }
-      let dates=night.stages.filter{$0.value>=2}.map(\.date)
-      if recorded != nil,let a=dates.min(),let b=dates.max() {
+      if recorded != nil,let (a,b)=night.bounds {
         return clock.string(from:a)+"–"+clock.string(from:b)
       }
       return ""
     }()
     let durationOnly=sleepScore==nil && fallback != nil
-    let energyName=fallback?.confirmed==false ? "电量变化":"睡眠电量"
+    let energyName="睡眠电量"
     let leftTitle=durationOnly ? "睡眠时长":"睡眠总分"
     if wide {
       var highlights=[SleepHighlight]()
@@ -390,22 +392,30 @@ struct YesterdayBoard: Sendable {
       }
       if let piece=fallback {
         let value=Self.duration(Int(piece.interval.end.timeIntervalSince(piece.interval.start)/60))
-        let help = !piece.confirmed ? "根据少动、压力和电量变化估计。":piece.interval.partial ? "只计算这段时间，整晚可能睡得更久。":"从入睡到醒来的时间。"
-        highlights.append(SleepHighlight("睡眠时长",bed,15,value,"",piece.confirmed ? timeRange:"约"+timeRange,help))
+        let help = piece.interval.partial ? "只计算这段时间，整晚可能睡得更久。":"从入睡到醒来的时间。"
+        highlights.append(SleepHighlight("睡眠时长",bed,15,value,"",timeRange,help))
         access.append("睡眠时长 "+value+" "+timeRange)
       }
       if let levels {
         let ends=batteryLevel(levels.start)+" → "+batteryLevel(levels.end)
-        let note=fallback==nil ? "这一觉身体电量的变化。下方是入睡和醒来时的电量。":"这里只算这段记录首尾两次电量的差值。"
+        let note=night.measuredPower.map{pair in
+          "手环在"+clock.string(from:pair.start.date)+"和"+clock.string(from:pair.end.date)+"测到的身体电量之差。"
+        } ?? (fallback==nil ? "这一觉开始和结束时的身体电量变化。":"这里只算这段记录首尾两次电量的差值。")
         highlights.append(SleepHighlight(energyName,icons[4],11,gain,"%",ends,note))
         access.append(energyName+" "+withUnit(gain,"%")+"  "+ends)
 
       }
       if recorded != nil,let stages=night.stageMinutes {
         let length=Self.duration(stages.asleep)
-        let awake="清醒"+ProfileDay.duration(stages.awake).replacingOccurrences(of:" ",with:"")
-        highlights.append(SleepHighlight("睡眠时长",bed,15,length,"",timeRange,"浅睡、深睡和快速眼动睡眠的总时长，已扣除"+awake+"。"))
-        access.append("睡眠时长 "+length+" "+timeRange+"  "+awake)
+        let awake="清醒"+String(stages.awake)+"分钟"
+        let gap=stages.unknown>0 ? "，另有"+String(stages.unknown)+"分钟未测到分期":""
+        let elapsed=night.bounds.map{ProfileDay.duration(Int(($0.end.timeIntervalSince($0.start)/60).rounded())).replacingOccurrences(of:" ",with:"")} ?? ""
+        let note="整段"+elapsed+"，其中"+awake+gap+"。只合计浅睡、深睡和快速眼动。"
+        highlights.append(SleepHighlight("睡眠时长",bed,15,length,"",timeRange,note))
+        access.append("睡眠时长 "+length+" "+timeRange+"  "+awake+gap)
+      } else if night.record != nil {
+        highlights.append(SleepHighlight("睡眠时长",bed,15,"--","",timeRange,"手环已给出起止时间，睡眠分期还不完整。"))
+        access.append("睡眠时长 -- "+timeRange)
       }
       if let stress=stats.pressure {
         let value=DayReview.number(stress)
@@ -414,7 +424,7 @@ struct YesterdayBoard: Sendable {
         access.append("睡眠压力 "+value+"%")
       }
       if highlights.isEmpty {
-        let reason=archive.failedFiles>0 ? "记录未读全":"暂未收到"
+        let reason=archive.failedFiles>0 ? "记录未读全":observed != nil ? "等待手环":"暂未收到"
         highlights.append(SleepHighlight("睡眠时长",bed,10,"--","",reason,"收到睡眠起止时间后显示。"))
         access.append("睡眠时长 "+reason)
       }
@@ -437,7 +447,7 @@ struct YesterdayBoard: Sendable {
         let minutes=Int(item.interval.end.timeIntervalSince(item.interval.start)/60)
         let length=String(format:"%d:%02d",minutes/60,minutes%60)
         grid.inlineReading(length,unit:"",left:14,baseline:108,color:7,maxScale:2,available:86)
-        grid.leading(item.confirmed ? timeRange:"约"+timeRange,95,99,6,TypeSize.text)
+        grid.leading(timeRange,95,99,6,TypeSize.text)
         access.append(leftTitle+" "+length+" "+timeRange)
       } else {
         let reason = archive.failedFiles > 0 ? "记录未读全" : "暂未收到"
@@ -504,6 +514,17 @@ struct YesterdayBoard: Sendable {
       }
     }
     var stages=[Int:DayReview.Reading]()
+    if let record=night.record {
+      for x in 0..<lineW {
+        let center=left.addingTimeInterval((Double(x)+0.5)*length/Double(lineW))
+        guard let level=record.level(at:center) else{continue}
+        if level==0 {
+          stageText[x]=moment.string(from:center)+"   未测到分期"
+        } else {
+          stages[x] = .init(date:center,value:Double(level),recovered:true)
+        }
+      }
+    }
     for r in night.stages {
       let x=position(r.date)
       guard (0..<lineW).contains(x), (stages[x]?.date ?? .distantPast) < r.date else { continue }

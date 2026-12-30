@@ -179,6 +179,27 @@ struct DayReview: Sendable {
     if let old=last["calories"],old.date<=date {last.removeValue(forKey:"calories")}
   }
   private(set) var sleep = [Int: Reading]()
+  private(set) var recordedSleep:RecordedSleep?
+  var hasSleep:Bool {recordedSleep != nil || !sleep.isEmpty}
+  var needsSleepFile:Bool {
+    if last["sleepScore"]==nil {return true}
+    if let record=recordedSleep {return record.totals==nil}
+    return sleep.isEmpty
+  }
+  mutating func add(_ record:RecordedSleep) {
+    guard window.contains(record.end) else{return}
+    if let old=recordedSleep {
+      // Deterministically pick a revised file, regardless of directory order.
+      let a=(old.revision,old.end,old.segments.count,old.assessment.count)
+      let b=(record.revision,record.end,record.segments.count,record.assessment.count)
+      guard b>a else{return}
+      for key in old.assessment.keys where last[key]?.date==old.end {last[key]=nil}
+    }
+    recordedSleep=record
+    for (key,value) in record.assessment {
+      add(key,at:record.end,value:value,recovered:true)
+    }
+  }
   private(set) var activities = [Date: Activity]()
   private var napRevisions = [Date: BandNap]()
   var naps: [BandNap] {
@@ -188,7 +209,7 @@ struct DayReview: Sendable {
     // Preserve compatibility with old records without counting hidden-only days.
     func included(_ key: String) -> Bool { key != "pushes" && key != "fitPushes" && key != "rmssd60" }
     return !naps.isEmpty || tracks.keys.contains(where: included) || last.keys.contains(where: included)
-      || !sleep.isEmpty || !activities.isEmpty
+      || hasSleep || !activities.isEmpty
   }
   private static let ranges: [String: ClosedRange<Double>] = [
     "heartRate": 1...254, "respiration": 1...126, "hrv": 1...32766, "rmssd60": 0.00001...512,
@@ -358,5 +379,47 @@ struct BandCalorieAudit: Sendable {
   func invalid(_ value:Double, at date:Date)->Bool {
     let i=upperBound(date)
     return i>0 && records[i-1].matches(value,at:date)
+  }
+}
+
+/// One primary sleep file belongs to the local day of its stop event. Keep
+/// the band's real intervals apart from legacy point-sampled sleep levels.
+/// Level zero explicitly means unmeasurable and never contributes to sleep.
+struct RecordedSleep: Sendable {
+  struct Segment:Sendable {
+    let start:Date
+    let end:Date
+    let level:Int
+  }
+  let start:Date
+  let end:Date
+  let revision:Date
+  let segments:[Segment]
+  let assessment:[String:Double]
+
+  func level(at date:Date)->Int? {
+    guard start<=date,date<end else{return nil}
+    var lo=0,hi=segments.count
+    while lo<hi {
+      let k=(lo+hi)/2
+      if segments[k].end<=date {lo=k+1} else {hi=k}
+    }
+    guard lo<segments.count,segments[lo].start<=date else{return nil}
+    return segments[lo].level
+  }
+  var totals:(asleep:Int,awake:Int,deep:Int,rem:Int,unknown:Int)? {
+    guard !segments.isEmpty else{return nil}
+    var seconds=[TimeInterval](repeating:0,count:5)
+    var edge=start
+    for part in segments {
+      guard part.start==edge,part.end>edge,(0...4).contains(part.level) else{return nil}
+      seconds[part.level]+=part.end.timeIntervalSince(edge)
+      edge=part.end
+    }
+    guard edge==end else{return nil}
+    let total=seconds[2]+seconds[3]+seconds[4]
+    guard total>=60 else{return nil}
+    func mins(_ value:TimeInterval)->Int {Int((value/60).rounded())}
+    return (mins(total),mins(seconds[1]),mins(seconds[3]),mins(seconds[4]),mins(seconds[0]))
   }
 }

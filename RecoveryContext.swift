@@ -6,17 +6,23 @@ enum RecoveryContext {
   struct Night {
     var staged = 0
     var stages = [DayReview.Reading]()
+    var record:RecordedSleep?
+    var bounds:(start:Date,end:Date)? {
+      if let record {return (record.start,record.end)}
+      let times=stages.filter{$0.value>=2}.map(\.date)
+      guard let start=times.min(),let end=times.max(),start<end else{return nil}
+      return (start,end)
+    }
     // These are the boundaries of the recorded sleep stages. Never infer a
     // bedtime from a clock, heart rate, battery level or a previous score.
     func recordedPeriod(in window: ReviewWindow) -> String? {
-      let ordered = stages.sorted { $0.date < $1.date }
-      guard let first = ordered.first(where: { $0.value >= 2 })?.date,
-            let last = ordered.last(where: { $0.value >= 2 })?.date,
-            first < last, window.contains(last),
-            !zip(ordered,ordered.dropFirst()).contains(where: {
-              $1.date > first && $0.date < last && $1.date.timeIntervalSince($0.date) > 1800
-            })
-      else { return nil }
+      guard let (first,last)=bounds,first<last,window.contains(last) else{return nil}
+      if record==nil {
+        let ordered=stages.sorted{$0.date<$1.date}
+        guard !zip(ordered,ordered.dropFirst()).contains(where:{
+          $1.date > first && $0.date < last && $1.date.timeIntervalSince($0.date) > 1800
+        }) else{return nil}
+      }
       let start = window.display(first,format:"MM/dd HH:mm")
       let same = window.contains(first)
       let end = window.display(last,format:same ? "HH:mm":"MM/dd HH:mm")
@@ -25,7 +31,8 @@ enum RecoveryContext {
     // A minute with no stage is unknown. Do not count gaps as sleep.
     // Use elapsed intervals (not an inclusive sample count) to match the
     // endpoints shown in the header, including the night a clock changes.
-    var stageMinutes:(asleep:Int,awake:Int,deep:Int,rem:Int)? {
+    var stageMinutes:(asleep:Int,awake:Int,deep:Int,rem:Int,unknown:Int)? {
+      if let record {return record.totals}
       let ordered=stages.sorted{$0.date<$1.date}
       guard let first=ordered.firstIndex(where:{$0.value>=2}),
             let last=ordered.lastIndex(where:{$0.value>=2}),first<last else{return nil}
@@ -43,15 +50,19 @@ enum RecoveryContext {
       }
       let total=Int(((sleep+awake)/60).rounded()),asleep=Int((sleep/60).rounded())
       guard asleep>=30 else{return nil}
-      return (asleep,total-asleep,Int((deep/60).rounded()),Int((rem/60).rounded()))
+      return (asleep,total-asleep,Int((deep/60).rounded()),Int((rem/60).rounded()),0)
     }
 
     var pulse = [Double]()
     var breathing = [Double]()
     var charges = [DayReview.Reading]()
-    // Compare only samples coincident with sleep phases. The first and
+    // CIRQA can send battery changes only, not one sample each minute.
+    // Retain the real reading times and never extrapolate across a missing edge.
+    var measuredPower:(start:DayReview.Reading,end:DayReview.Reading)?
+    // For older minute streams compare only coincident samples. The first and
     // last quarter-hour medians suppress single-sample edge artifacts.
     var chargeEndpoints: (start: Double, end: Double)? {
+      if record != nil {return measuredPower.map{($0.start.value,$0.end.value)}}
       guard charges.count >= 30, let begin = charges.map(\.date).min(),
         let end = charges.map(\.date).max(), end.timeIntervalSince(begin) >= 3600
       else { return nil }
@@ -70,6 +81,34 @@ enum RecoveryContext {
   }
   static func night(endingOn day: DayReview, previous: DayReview) -> Night {
     var result = Night()
+    if let record=day.recordedSleep {
+      result.record=record
+      result.staged=record.totals?.asleep ?? 0
+      var power=[DayReview.Reading]()
+      for period in [previous,day] {
+        let naps=period.naps
+        func asleep(_ point:DayReview.Reading)->Bool {
+          (record.level(at:point.date) ?? 0)>=2 &&
+          !naps.contains(where:{$0.start<=point.date && ($0.end ?? .distantPast)>point.date})
+        }
+        for p in period.track("heartRate").points.values where asleep(p) {result.pulse.append(p.value)}
+        for p in period.track("respiration").points.values where asleep(p) {result.breathing.append(p.value)}
+        for p in period.track("bodyBattery").points.values where p.date<=record.end &&
+            p.date.timeIntervalSince(record.start) >= -300 {
+          power.append(p)
+        }
+      }
+      let nearStart=power.filter{$0.date.timeIntervalSince(record.start)<=900}
+      func distance(_ p:DayReview.Reading)->(TimeInterval,Date) {
+        (abs(p.date.timeIntervalSince(record.start)),p.date)
+      }
+      if record.end.timeIntervalSince(record.start)>=3600,
+         let start=nearStart.min(by:{distance($0)<distance($1)}),
+         let end=power.max(by:{$0.date<$1.date}),record.end.timeIntervalSince(end.date)<=900,start.date<end.date {
+        result.measuredPower=(start,end)
+      }
+      return result
+    }
     // Measurements must coincide with a recorded sleep stage, not simply
     // occur at night. Limit the evaluation to the evening and next morning.
     for (period, evening) in [(previous, true), (day, false)] {
@@ -200,9 +239,10 @@ enum RecoveryContext {
     if let interval = lastNight.recordedPeriod(in:today.window) {
       output.append("同一觉的睡眠分期记录时间 " + interval + "。只写记录时段，中间可能有清醒。")
       if let duration=lastNight.stageMinutes {
-        output.append("连续分期累计，实际睡眠"+String(duration.asleep)+"分钟，深睡"+String(duration.deep)+"分钟，快速眼动"+String(duration.rem)+"分钟，中途清醒"+String(duration.awake)+"分钟。")
+        let gap=duration.unknown>0 ? "，另有"+String(duration.unknown)+"分钟未测出分期，未计入睡眠或清醒":""
+        output.append("分期累计睡眠"+String(duration.asleep)+"分钟，深睡"+String(duration.deep)+"分钟，快速眼动"+String(duration.rem)+"分钟，中途清醒"+String(duration.awake)+"分钟"+gap+"。")
       }
-    } else if let observed=book.observedSleep {
+    } else if let observed=book.observedSleep,observed.confirmed {
       output.append(observed.summary(book.zone))
     } else if latest.span != nil && lastNight.staged == 0 {
       output.append(latest.summary)
@@ -212,13 +252,13 @@ enum RecoveryContext {
     var charge = PersonalBaseline()
     for d in 1...28 {
       let night = night(endingOn: book.day(d), previous: book.day(d + 1))
-      if let v = night.charge { charge.include(v, daysAgo: d) }
+      if (night.record == nil) == (lastNight.record == nil),let v = night.charge { charge.include(v, daysAgo: d) }
       if night.pulse.count >= 30, let v = median(night.pulse, 0.5) { pulse.include(v, daysAgo: d) }
       if night.breathing.count >= 30, let v = median(night.breathing, 0.5) {
         breathing.include(v, daysAgo: d)
       }
     }
-    output.append("恢复背景  昨日18时至今日12时（截止快照），只取明确标记浅睡、深睡或快速眼动的同分钟样本。仅描述记录点，不推算实睡时长、睡眠效率或静息心率。")
+    output.append("恢复背景  睡眠心率和呼吸只取手环标记浅睡、深睡或快速眼动时的样本。仅描述记录点，不推算实睡时长、睡眠效率或静息心率。")
     func summarize(_ name: String, _ values: [Double], _ baseline: PersonalBaseline) {
       guard values.count >= 30, let v = median(values, 0.5) else {
         output.append(name + "不足30个对应分钟，不做夜间比较。")
@@ -238,12 +278,14 @@ enum RecoveryContext {
     }
     let yesterday = book.yesterday
     if let change = lastNight.charge {
-      var detail =
-        "睡眠分期内身体电量首尾15分钟中位数之差 " + DayReview.number(change, decimals: 1, signed: true) + "%。"
+      let kind=lastNight.measuredPower.map{ pair in
+        "睡眠起止附近的身体电量变化（"+today.window.display(pair.start.date,format:"HH:mm")+"–"+today.window.display(pair.end.date,format:"HH:mm")+"）"
+      } ?? "睡眠分期内身体电量首尾15分钟中位数之差 "
+      var detail=kind + DayReview.number(change, decimals: 1, signed: true) + "%。"
       if charge.fourWeeks.count >= 7, let typical = median(charge.fourWeeks, 0.5) {
         detail += "近28夜同口径中位数 " + DayReview.number(typical, decimals: 1, signed: true) + "%。"
       }
-      output.append(detail + "不代表整晚完整充电量。")
+      output.append(detail)
     }
     for (name, day) in [("昨日", yesterday), ("今日", today)] {
       for pair in napComparisons(day) {

@@ -117,7 +117,7 @@ struct HealthProfile: Sendable {
   init(_ book:ReviewArchive, events:[PersonalEvent], memory:Bool) {
     self.memory=memory
     reports=memory ? Self.dailyReports(events,now:book.now,zone:book.zone):[:]
-    sleep=book.observedSleep
+    sleep=book.observedSleep.flatMap{$0.confirmed ? $0:nil}
     band=book.profileFromBand.flatMap{snapshot in
       guard snapshot.stamp<=book.now,book.now.timeIntervalSince(snapshot.stamp)<90*86400 else{return nil}
       return snapshot
@@ -150,8 +150,7 @@ struct HealthProfile: Sendable {
       let valid=night.recordedPeriod(in:day.window) != nil
       energy.append(valid ? night.charge:nil)
       if i<28, valid {
-        let sleep=night.stages.filter{$0.value>=2}.map(\.date)
-        if let start=sleep.min(),let end=sleep.max(), end.timeIntervalSince(start)>=3600 {
+        if let (start,end)=night.bounds,end.timeIntervalSince(start)>=3600 {
           func localMinute(_ stamp:Date)->Double {
             Double(cal.component(.hour,from:stamp)*60+cal.component(.minute,from:stamp))
           }

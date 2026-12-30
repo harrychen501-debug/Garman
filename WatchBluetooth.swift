@@ -86,6 +86,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
         return String(info.unitID)
     }
     var isTransferringFiles: Bool { session?.isSyncing == true }
+    var canReadBandFiles:Bool { isConnected && protocolReady && canSyncFiles && !linkBusy }
     @Published var showAllDevices = false { didSet { publishNearby() } }
     private(set) var archiveRegion: GarminRegion = .china
     @Published var autoReconnect = AppPreferences.shared.object(forKey: "watchAutoReconnect") as? Bool ?? true {

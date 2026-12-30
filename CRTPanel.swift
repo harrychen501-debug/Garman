@@ -391,6 +391,7 @@ private struct ReviewRequest: Equatable {
   let active: Bool
   let transferring: Bool
   let morningMinute: Int?
+  let fileRevision:Int
   let extra: [Int]
 }
 
@@ -398,6 +399,7 @@ private struct ReviewSnapshot {
   let scope: ReviewScope
   let board: YesterdayBoard?
   let warning: String?
+  let waitingForSleep:Bool
   let revision = UUID()
 }
 
@@ -632,7 +634,7 @@ private struct ReviewSnapshot {
     }
     return ReviewRequest(
       scope: reviewScope, active: active,
-      transferring: band.isTransferringFiles, morningMinute: minute, extra: extra)
+      transferring: band.isTransferringFiles, morningMinute: minute, fileRevision:model.bandFileRevision, extra: extra)
   }
   private var needRequest:NeedRequest {
     let use=reviewScope
@@ -695,18 +697,18 @@ private struct ReviewSnapshot {
       } else if !archive.yesterday.hasData {
         warning = "昨日缺测"
       }
-      return YesterdayBoard(archive, extra: key.extra, notice: warning,wide:true)
+      return (YesterdayBoard(archive, extra: key.extra, notice: warning,wide:true),archive.today.needsSleepFile)
     }
     let result = await withTaskCancellationHandler(
       operation: { await work.result }, onCancel: { work.cancel() })
     guard !Task.isCancelled, request == key else { return }
     switch result {
-    case .success(let board):
-      snapshot = ReviewSnapshot(scope: scope, board: board, warning: nil)
+    case .success(let (board,waiting)):
+      snapshot = ReviewSnapshot(scope: scope, board: board, warning: nil,waitingForSleep:waiting)
     case .failure:
       let old = projection
       snapshot = ReviewSnapshot(
-        scope: scope, board: old, warning: old == nil ? "无法打开本机历史" : "刷新失败，显示旧记录")
+        scope: scope, board: old, warning: old == nil ? "无法打开本机历史" : "刷新失败，显示旧记录",waitingForSleep:false)
     }
   }
 
@@ -1214,7 +1216,13 @@ private struct ReviewSnapshot {
     .onChange(of: model.localHistoryGeneration) { _, _ in chat.cancel();resetScope() }
     .onChange(of: date) { _, _ in resetScope() }
     .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { t in
-      if model.menuPresented && !model.preview { now = t }
+      if model.menuPresented && !model.preview {
+        now = t
+        if yesterday,let snapshot,snapshot.waitingForSleep,snapshot.scope==reviewScope,
+           let device=snapshot.scope.device {
+          model.refreshPendingSleep(device:device,link:snapshot.scope.link,waiting:snapshot.waitingForSleep,at:t)
+        }
+      }
     }
     .onReceive(Timer.publish(every: 90, on: .main, in: .common).autoconnect()) { _ in
       if model.menuPresented && chatOpen {chat.suggest(model,mode:mode,online:linked,ask:true)}

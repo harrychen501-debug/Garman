@@ -91,6 +91,12 @@ struct ReviewArchive: Sendable {
     let period = window(nap.start)
     days[period.start, default: DayReview(window: period)].add(nap)
   }
+  mutating func add(_ sleep:RecordedSleep) {
+    guard sleep.end<=now,sleep.end >= (lowerBound ?? .distantPast),
+          only?.contains(sleep.end) != false else{return}
+    let day=window(sleep.end)
+    days[day.start,default:DayReview(window:day)].add(sleep)
+  }
   mutating func add(_ session: DayReview.Activity) {
     guard session.end <= now, session.start >= (lowerBound ?? .distantPast),
       only?.contains(session.start) != false

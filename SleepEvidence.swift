@@ -121,7 +121,7 @@ struct SleepEvidence:Sendable {
 
 extension ReviewArchive {
   var observedSleep:SleepEvidence? {
-    guard today.sleep.isEmpty else{return nil}
+    guard !today.hasSleep,today.last["sleepScore"]==nil else{return nil}
     let key=ProfileFacts.key(today.window.start,zone:zone)
     guard !dismissedSleep.contains(key) else{return nil}
     return SleepEvidence.find(today,previous:yesterday,manual:confirmedSleep[key],now:now)
@@ -146,9 +146,8 @@ struct SleepMeasures:Sendable {
   let levels:(start:Double,end:Double)?
   init(current:DayReview,previous:DayReview,night:RecoveryContext.Night,fallback:SleepEvidence?) {
     let verified=night.recordedPeriod(in:current.window) != nil
-    let staged=verified ? night.stages.filter{$0.value>=2}.map(\.date):[]
-    let first=staged.min() ?? fallback?.interval.start
-    let last=staged.max() ?? fallback?.interval.end
+    let first=verified ? night.bounds?.start:fallback?.interval.start
+    let last=verified ? night.bounds?.end:fallback?.interval.end
     start=first;end=last
     levels=verified ? night.chargeEndpoints:fallback?.levels
     partial=fallback?.interval.partial==true || fallback?.confirmed==false
@@ -160,7 +159,11 @@ struct SleepMeasures:Sendable {
         var rows=[Point]()
         for slice in [previous,current] {
           for (k,p) in slice.track(id).points where p.date>=first && p.date<=last {
-            if verified && (slice.sleep[k]?.value ?? 0)<2 {continue}
+            if verified {
+              if let record=night.record {
+                guard (record.level(at:p.date) ?? 0)>=2 else{continue}
+              } else if (slice.sleep[k]?.value ?? 0)<2 {continue}
+            }
             if slice.naps.contains(where:{$0.start<=p.date && ($0.end ?? .distantPast)>p.date}) {continue}
             rows.append(p)
           }
@@ -170,7 +173,7 @@ struct SleepMeasures:Sendable {
     }
     points=samples
     func median(_ key:String)->Double? {
-      guard let values=samples[key],values.count>=max(30,(minutes ?? staged.count)/2) else{return nil}
+      guard let values=samples[key],values.count>=max(30,(minutes ?? night.staged)/2) else{return nil}
       return PersonalBaseline.quantile(values.map(\.value),0.5)
     }
     pulse=median("heartRate") ?? fallback?.pulse
@@ -265,10 +268,10 @@ extension SleepMeasures {
     let staged=night.stageMinutes
     let recent=history.suffix(29)
     let nights=zip(recent,recent.dropFirst()).map{RecoveryContext.night(endingOn:$1,previous:$0)}
-    let prior=nights.compactMap{$0.stageMinutes}
+    let prior=nights.compactMap{$0.stageMinutes}.filter{$0.unknown==0}
     let minutes=asleep.map(Double.init)
     let powerGain=levels.map{$0.end-$0.start}
-    let reference=typical(nights.compactMap{$0.charge})
+    let reference=typical(nights.filter{($0.record==nil)==(night.record==nil)}.compactMap{$0.charge})
     let durationDelta=minutes.flatMap{m in typical(prior.map{Double($0.asleep)}).map{m-$0}}
     let response=powerGain.flatMap{value in reference.map{value-$0}}
     let pressureChange=summary("sleepStress").flatMap{v in usual("sleepStress").map{v-$0}}
@@ -276,7 +279,7 @@ extension SleepMeasures {
     let pulseChange=pulse.flatMap{p in typical(nights.compactMap{$0.pulse.count>=30 ? PersonalBaseline.quantile($0.pulse,0.5):nil}).map{p-$0}}
     func diff(_ value:Double)->String {DayReview.number(abs(value))}
     let segment=partial ? "这段时间":"这一觉"
-    let stagesOK = staged != nil && !partial
+    let stagesOK = staged?.unknown==0 && !partial
     if !confirmed && partial {
       if let levels,levels.end>levels.start {
         add("这段时间动得少，身体电量在恢复，可能睡着了")
@@ -299,6 +302,10 @@ extension SleepMeasures {
       add("和自己的平时相比，这一觉身体电量"+(delta>0 ? "多":"少")+"恢复了"+diff(delta)+"%")
     } else if let levels,levels.end>levels.start {
       add(segment+"补回了"+diff(levels.end-levels.start)+"%的身体电量")
+    }
+    if let staged,staged.unknown>0 {
+      let awake=staged.awake>0 ? "中途清醒了"+String(staged.awake)+"分钟，另有":"有"
+      add(awake+String(staged.unknown)+"分钟手环没分辨出睡眠状态")
     }
     if let line=pace(window) {add(line)}
     if let line=bookends(window) {add(line)}
