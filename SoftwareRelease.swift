@@ -22,18 +22,19 @@ struct PulseVersion: Comparable, Equatable {
 }
 
 struct PulseRepository: Equatable {
-    static let defaultName = "harrychen501-debug/Garmean"
+    static let defaultName = "harrychen501-debug/Garman"
     static let appID = "io.github.harrychen501-debug.Garmean"
     static let appName = "Garmean.app"
     static let assetName = "Garmean-macOS-arm64.zip"
     var slug: String { Self.defaultName }
-    var url: URL { URL(string: "https://github.com/\(slug)")! }
+    static let projectURL = URL(string: "https://github.com/" + defaultName)!
+    var url: URL { Self.projectURL }
     var latestURL: URL { URL(string: "https://api.github.com/repos/\(slug)/releases/latest")! }
 
     // No user preference, mirror or legacy fork can change the trusted origin.
     init?(_ input: String) {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = "https://github.com/" + Self.defaultName
+        let base = Self.projectURL.absoluteString
         guard [Self.defaultName, base, base + "/", base + ".git"].contains(name) else { return nil }
     }
     func permitsReleaseURL(_ candidate: URL, tag: String) -> Bool {

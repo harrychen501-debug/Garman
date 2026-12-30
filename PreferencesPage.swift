@@ -104,9 +104,9 @@ struct PreferencesPage: View {
                 Text(aboutVersionLabel).font(PulseTheme.font(size:12,design:.monospaced)).foregroundStyle(PulseTheme.secondary)
             }.frame(maxWidth:.infinity).padding(.vertical,18)
             PreferenceBlock(title:"开源项目") {
-                PreferenceLine(title:"源代码") { Link("GitHub ↗",destination:URL(string:"https://github.com/harrychen501-debug/Garmean")!) }
-                PreferenceLine(title:"反馈") { Link("GitHub Issues ↗",destination:URL(string:"https://github.com/harrychen501-debug/Garmean/issues")!) }
-                PreferenceLine(title:"开源许可") { Link("MIT License ↗",destination:URL(string:"https://github.com/harrychen501-debug/Garmean/blob/main/LICENSE")!) }
+                PreferenceLine(title:"源代码") { Link("GitHub ↗",destination:PulseRepository.projectURL) }
+                PreferenceLine(title:"反馈") { Link("GitHub Issues ↗",destination:PulseRepository.projectURL.appendingPathComponent("issues")) }
+                PreferenceLine(title:"开源许可") { Link("MIT License ↗",destination:PulseRepository.projectURL.appendingPathComponent("blob/main/LICENSE")) }
                 PreferenceLine(title:"软件更新", showDivider: false) { Button(L10n.text("检查更新")) { model.openSettings(.updates) } }
             }
         }
