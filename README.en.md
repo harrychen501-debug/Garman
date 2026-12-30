@@ -26,7 +26,7 @@ Garman connects your Garmin CIRQA to your Mac over Bluetooth. Glance at your hea
 
 **Right now.** The scanline figure follows your pulse and breathing. Its feet light up as you walk. Hover over a label for its meaning or a chart for the reading at that minute. Optional screen tracking shows today’s total and the current work session.
 
-**Last night.** Swipe beside the figure or press `←`. One timeline follows sleep from bedtime to waking, even across midnight. Compare sleep stages, heart rate, breathing and Body Battery. Awake periods and gaps in the recording stay distinct.
+**Last night.** Swipe beside the figure or press `←`. One timeline follows sleep from bedtime to waking, even across midnight. Awake periods and gaps stay distinct. If the sleep score is missing, opening this view asks the connected band for it again.
 
 **Eight weeks.** Scroll past yesterday’s activity to the [full trend view](Garman-trends.png). Each dot represents a day. Press `→` to go back. The top-right arrow dismisses the panel and keeps the band connected.
 
@@ -35,13 +35,13 @@ Garman connects your Garmin CIRQA to your Mac over Bluetooth. Glance at your hea
 Open the conversation with the small arrow at the bottom. Ask how you’re doing. When interpreting HRV, Garman looks for readings from a similar time of day at a similar heart rate. Drag the arrow up for more room. The same conversation follows you between panels.
 
 <p align="center">
-  <img width="44%" src="Garman-chat.png" alt="A simulated conversation asking whether a familiar rise in steps and heart rate was another dog walk">
-  <img width="53%" src="Garman-profile.png" alt="A simulated profile with two confirmed dog walks and next-day comparisons after late workdays">
+  <img width="43.626%" src="Garman-chat.png" alt="A simulated conversation asking whether a familiar rise in steps and heart rate was another dog walk">
+  <img width="54.374%" src="Garman-profile.png" alt="A simulated profile with two confirmed dog walks and next-day comparisons after late workdays">
 </p>
 
 In the example, the wearer confirmed two dog walks. A similar change in steps and heart rate prompts a question in the conversation. You can confirm, correct or skip it. Only activities you confirm enter your profile.
 
-Tell Garman which evenings you worked late and which you finished on time. Once each group has at least five days and the comparison holds up across days, your profile can show differences in next-day sleep score, overnight HRV and resting heart rate.
+Wondering how late workdays line up with your sleep? The current habit tracker recognizes short Chinese entries like “今天加班了” (worked late today) and “今天没加班” (didn’t work late today). With at least five days in each group, your profile shows consistent differences in sleep score, overnight HRV or resting heart rate the next morning.
 
 ## Connect your band
 
@@ -56,12 +56,10 @@ Tested with **Garmin CIRQA**. Other models may expose different readings or may 
 
 ## What leaves your Mac?
 
-| Feature | Data use |
-| --- | --- |
-| Live readings and history | Stored locally per band by default. AI is optional. |
-| Screen time and weather | Screen time uses display, lock and input-idle state. Five idle minutes end a session. It reads neither your camera nor screen contents. Choose a city or use location for weather from [Open-Meteo](https://open-meteo.com/). |
-| Questions | Sign in to the Codex CLI on this Mac with your own account. OpenAI processes the question, a band summary and relevant excerpts when memory is enabled. Some answers get a second review with the draft. Calls count toward your usage. |
-| Background analysis | Off by default. Enable morning and evening checks or analysis of sustained heart rate or stress increases. Change-triggered checks have no daily cap. Automatic requests may include a band summary, general activity tags and enabled screen-time or movement context. They exclude raw conversations, medical history, calendar entries and coordinates. |
+- **Live readings and history** stay on this Mac by default, organized by band. AI is optional.
+- **Screen time** uses the display, lock state and time since the last input. Five idle minutes end a session. Garman never reads the camera or screen contents. For **weather**, choose a city or use location with [Open-Meteo](https://open-meteo.com/).
+- **Questions** use your own [Codex CLI](https://developers.openai.com/codex/cli/) sign-in. OpenAI processes your question, a band summary and relevant excerpts when memory is enabled. Some answers get a second review that includes the draft. Calls count toward your usage.
+- **Background analysis** is off by default. Enable morning and evening checks or analysis of sustained heart rate or stress increases. Change-triggered checks have no daily cap. Automatic requests can include band summaries, general activity tags and enabled screen-time or movement context. They exclude raw chats, medical history, calendar entries and coordinates.
 
 ## Build and explore
 
@@ -73,7 +71,7 @@ cd Garman
 bash build-release.sh
 ```
 
-The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](Garman-2.2.7-source.zip) includes the original directory structure, tests, demo and build instructions.
+The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.7-source.zip) includes the original directory structure, tests, demo and build instructions.
 
 [Metric definitions and calculations (Chinese)](CAPABILITIES.md) · [Analysis instructions (Chinese)](Analysis.zh-Hans.md) · [MIT license](LICENSE)
 
