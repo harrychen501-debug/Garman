@@ -58,7 +58,7 @@ extension Instrument {
       provider: CGDataProvider(data: data as CFData)!, decode: nil, shouldInterpolate: false,
       intent: .defaultIntent)!
   }
-  fileprivate var image: Image {
+  var image: Image {
     Image(decorative: Self.bitmap(pixels, width: columns), scale: 2).interpolation(.none)
   }
 }
@@ -588,6 +588,8 @@ private struct ReviewSnapshot {
   @State private var demoStep: Date?
   @State private var yesterday = false
   @State private var healthOpen = false
+  @State private var breathOpen = false
+  @State private var breathStart:BreathPlan?
   @State private var snapshot: ReviewSnapshot?
   @State private var demoRevision = UUID()
   @State private var now = Date()
@@ -614,6 +616,7 @@ private struct ReviewSnapshot {
       if args.contains("--small-chat-showcase") {_preferredChatHeight=State(initialValue:216)}
       _yesterday=State(initialValue:args.contains("--history-showcase"))
       _healthOpen=State(initialValue:args.contains("--profile-showcase"))
+      _breathOpen=State(initialValue:["breath","breath-run","breath-pause","breath-result"].contains{args.contains("--"+$0+"-showcase")})
       _disconnected=State(initialValue:args.contains("--offline-showcase"))
       _mode=State(initialValue:args.contains("--active-showcase") ? .moving : args.contains("--missing-showcase") ? .missing : args.contains("--change-showcase") ? .change : .resting)
       if args.contains("--link-showcase") {_tab=State(initialValue:2)}
@@ -634,7 +637,7 @@ private struct ReviewSnapshot {
       maintaining: model.isClearingReadingHistory || model.isMaintainingLocalStorage)
   }
   private var request: ReviewRequest {
-    let active = yesterday && model.menuPresented && !model.preview
+    let active = yesterday && !breathOpen && model.menuPresented && !model.preview
     // While the board stays open, refresh only when an actual new minute of
     // morning energy arrives. A redraw or a keep-alive must not read 57 days.
     var minute: Int?
@@ -676,7 +679,24 @@ private struct ReviewSnapshot {
     if model.preview {minutes=480}
     else if let (prior,value)=target,prior.device==key.device,prior.window==key.window,
             prior.revision==key.revision,key.active {minutes=value}
-    return DailyGuidance.lines(target:minutes,screen:screenUse,energy:live(4))
+    let lines=DailyGuidance.lines(target:minutes,screen:screenUse,energy:live(4))
+    guard linked,!yesterday,!healthOpen,!breathOpen,!model.preview,band.batteryCharging != true,
+          let since=band.connectedSince,let owner=band.bandArchiveID,owner==band.pairedBandID else{return lines}
+    func series(_ kind:MetricKind)->[(Date,Double)] {
+      var source=model.history[kind] ?? []
+      if let current=model.metrics[kind] {source.append(current)}
+      let cached=model.panelTrail.points(kind.rawValue,device:owner)
+        .filter{$0.date>=since && now.timeIntervalSince($0.date)<=240}
+        .map{($0.date,$0.value)}
+      return cached+source.suffix(300).compactMap{ pt in
+        guard pt.origin == .watch,pt.timestampIsMeasurement != false,pt.timestamp>=since else{return nil}
+        return (pt.timestamp,pt.value)
+      }
+    }
+    if BreathPlan.offer(stress:series(.stress),steps:series(.steps),at:now) {
+      return ["压力这几分钟偏高，可以试试呼吸训练里的快速放松"]+lines
+    }
+    return lines
   }
   private var projection: YesterdayBoard? {
     // Gate rendering synchronously, even before the replacement task has started.
@@ -849,7 +869,7 @@ private struct ReviewSnapshot {
     let power = (linked ? battery : nil).map { "，电量 \($0)%" } ?? ""
     return ZStack(alignment: .topLeading) {
       grid.image.accessibilityLabel((model.preview ? (linked ? "CIRQA 已连接" : "CIRQA 已断开") : band.dataStatus) + power)
-      hit("手环连接", 273+dx, 0, 37, 35) { choose(2) }
+      if !breathOpen {hit("手环连接", 273+dx, 0, 37, 35) { choose(2) }}
       hit("收回菜单栏",311+dx,0,39,35) {onDismiss()}
     }.frame(width: dashboardWidth, height: 54)
   }
@@ -999,7 +1019,8 @@ private struct ReviewSnapshot {
       .offset(x:figureBox.minX,y:figureBox.minY)
       metricHelp
       if hasUpdate { hit("可用更新", Instrument.homeWidth-58, 0, 58, 28) { choose(3) } }
-      hit("健康档案", Instrument.homeWidth/2-40,Instrument.profileY(showScreen)-5-Instrument.headerHeight,80,21) { tab = -1; healthOpen = true }
+      hit("呼吸训练",Instrument.homeWidth/2-76,Instrument.profileY(showScreen)-5-Instrument.headerHeight,74,21) {openBreath(nil)}
+      hit("健康档案", Instrument.homeWidth/2+2,Instrument.profileY(showScreen)-5-Instrument.headerHeight,74,21) { tab = -1; healthOpen = true }
       if model.preview { hit("切换静息、活动、缺测和恢复波动", Instrument.homeWidth-114, 0, 114, 28) { changeDemo() } }
     }.frame(width: dashboardWidth, height: homeContentHeight, alignment: .topLeading)
   }
@@ -1147,7 +1168,14 @@ private struct ReviewSnapshot {
     }.frame(width:dashboardWidth,height:layout.top+drawerHeight,alignment:.top).clipped()
   }
   private var canvasSize:CGSize {
-    CGSize(width:dashboardWidth,height:layout.height)
+    CGSize(width:dashboardWidth,height:breathOpen ? 54+CGFloat(BreathDial.height)*1.5:layout.height)
+  }
+  private func openBreath(_ plan:BreathPlan?) {
+    dragOrigin=nil;tab = -1;healthOpen=false;yesterday=false
+    breathStart=plan;breathOpen=true
+  }
+  private func closeBreath() {
+    breathOpen=false;breathStart=nil
   }
   private func resizeChat(_ translation:CGFloat,_ ended:Bool) {
     guard chatOpen else{return}
@@ -1166,12 +1194,17 @@ private struct ReviewSnapshot {
   }
   private func panes(_ natural:CGSize)->some View {
     VStack(spacing:0) {
-      dashboard
-      ConversationDivider(open:chatOpen,unread:unseen,suggestions:suggestions,active:model.menuPresented,toggle:{chatOpen.toggle()},resize:resizeChat)
-      if chatOpen {
-        ConversationPane(chat:chat,model:model,mode:mode,online:linked,
-            short:layout.chat<246,expanded:$chatOpen,pinned:$pinned,onPin:onPin)
-          .frame(width:dashboardWidth,height:layout.chat).clipped()
+      if breathOpen {
+        header()
+        BreathPanel(model:model,band:band,online:linked,initial:breathStart,close:closeBreath)
+      } else {
+        dashboard
+        ConversationDivider(open:chatOpen,unread:unseen,suggestions:suggestions,active:model.menuPresented,toggle:{chatOpen.toggle()},resize:resizeChat)
+        if chatOpen {
+          ConversationPane(chat:chat,model:model,mode:mode,online:linked,
+              short:layout.chat<246,expanded:$chatOpen,pinned:$pinned,onPin:onPin,openBreath:openBreath)
+            .frame(width:dashboardWidth,height:layout.chat).clipped()
+        }
       }
     }
     .onChange(of:chatOpen) {_,visible in
@@ -1197,7 +1230,7 @@ private struct ReviewSnapshot {
     .onChange(of: size) { _, s in onSize(s) }
     .onChange(of: model.requestedUpdatePane,initial:true) { _, requested in
       guard requested else{return}
-      yesterday=false;healthOpen=false
+      yesterday=false;healthOpen=false;closeBreath()
       tab=3
       model.requestedUpdatePane=false
     }

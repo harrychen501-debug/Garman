@@ -28,6 +28,10 @@ Garman 让 Mac 通过蓝牙直连 Garmin CIRQA 手环。工作时，抬眼就能
 
 **[计步时哪里会亮？](Garman-Motion.gif)**　开启屏幕使用时间后，亮屏、解锁且最近五分钟有操作，新增步数只点亮手。锁屏、熄屏、五分钟没操作或关闭这项来源后，新步数点亮脚。判断只用于显示，手环报出的步数保持原样。
 
+**[跟着人物做一次呼吸训练](Garman-Breath.gif)**　点人物脚下的「呼吸训练」，或在对话里说「开始快速放松」。看着外圈扩大、停留、缩小，跟着倒数呼吸。四套练习都能离线使用，收起窗口会暂停。连接手环后还可以对比练习前后的心率、压力和呼吸频率。
+
+**按错了运动键？** 在对话里说「忽略今天14:20的运动」。原始文件留在本机，说「恢复上次忽略的运动」即可撤销。
+
 **最近一觉**　在人物旁横滑或按 `←`。从入睡到醒来，跨过午夜也画在同一条时间线上。夜里醒了多久、哪段没测到，可以分开看。睡眠总分还没传来时，打开这一页会自动向已连接的手环补读。
 
 **过去八周**　往下看昨天的活动，再看[完整趋势图](Garman-trends.png)。每个点对应一天。按 `→` 回到主页，点右上角的箭头收起面板，蓝牙仍保持连接。
@@ -73,7 +77,7 @@ cd Garman
 bash build-release.sh
 ```
 
-本机构建产物为 `dist/Garmean.app`，使用临时签名。[正式版](https://github.com/harrychen501-debug/Garman/releases/latest)提供已公证的安装包和 SHA-256 校验文件。[分层源码包](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.8-source.zip) 内含测试、演示与构建说明。
+本机构建产物为 `dist/Garmean.app`，使用临时签名。[正式版](https://github.com/harrychen501-debug/Garman/releases/latest)提供已公证的安装包和 SHA-256 校验文件。[分层源码包](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.9-source.zip) 内含测试、演示与构建说明。
 
 [指标定义与计算依据](CAPABILITIES.md) · [分析规则](Analysis.zh-Hans.md) · [MIT 许可](LICENSE)
 

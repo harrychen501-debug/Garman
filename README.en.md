@@ -28,6 +28,10 @@ Garman connects your Garmin CIRQA to your Mac over Bluetooth. Glance at your hea
 
 **[See the motion cues](Garman-Motion.gif)**. With screen time enabled, new steps light the hands while the Mac is awake, unlocked and has seen input in the last five minutes. When the display sleeps, the Mac locks, five idle minutes pass or tracking is off, new steps light the feet. The band’s step count stays intact.
 
+**[Follow the breathing guide](Garman-Breath.gif)** from the shortcut below the figure. Pick one of four offline routines and follow the ring and countdown. Closing the panel pauses the timer. With a band connected, compare heart rate, stress and breathing rate before and after the session.
+
+**Accidental recording?** Tell the chat `忽略今天14:20的运动` to exclude an activity that started at 14:20 today. The original file stays intact. Use `恢复上次忽略的运动` to undo the latest correction.
+
 **Last night.** Swipe beside the figure or press `←`. One timeline follows sleep from bedtime to waking, even across midnight. Awake periods and gaps stay distinct. If the sleep score is missing, opening this view asks the connected band for it again.
 
 **Eight weeks.** Scroll past yesterday’s activity to the [full trend view](Garman-trends.png). Each dot represents a day. Press `→` to go back. The top-right arrow dismisses the panel and keeps the band connected.
@@ -73,7 +77,7 @@ cd Garman
 bash build-release.sh
 ```
 
-The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.8-source.zip) includes the original directory structure, tests, demo and build instructions.
+The local build produces an ad hoc signed `dist/Garmean.app`. [Official releases](https://github.com/harrychen501-debug/Garman/releases/latest) include a notarized build and SHA-256 checksum. The [full source archive](https://github.com/harrychen501-debug/Garman/raw/refs/heads/main/Garman-2.2.9-source.zip) includes the original directory structure, tests, demo and build instructions.
 
 [Metric definitions and calculations (Chinese)](CAPABILITIES.md) · [Analysis instructions (Chinese)](Analysis.zh-Hans.md) · [MIT license](LICENSE)
 

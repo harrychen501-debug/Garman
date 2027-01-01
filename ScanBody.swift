@@ -43,7 +43,7 @@ enum ScanBody {
   static func width(_ large:Bool)->Int {large ? 174:136}
   static func height(_ large:Bool)->Int {large ? 266:208}
   static func render(_ angle: Double, expansion: Double = 0,large:Bool=false,
-                     sway:Double=0, lightHands:Bool=false) -> [UInt8] {
+                     sway:Double=0, lightHands:Bool=false, guide:Bool=false) -> [UInt8] {
     let cols=Self.width(large),rows=Self.height(large)
     let magnification=Double(rows)/208
 
@@ -62,9 +62,9 @@ enum ScanBody {
       let chest=ribs*lift
       // Shift weight over planted feet. The upper body moves less than
       // one lamp width. Keep the hands on the same depth-tested surface.
-      let x=p.x*(1+chest*0.024)+lean*ease((190-p.y)/148)
+      let x=p.x*(1+chest*(guide ? 0.072:0.024))+lean*ease((190-p.y)/148)
       let z=p.z+lift*0.19+chest*(0.62+0.057*p.z)
-      let h=p.y-lift*0.88-chest*0.38
+      let h=p.y-lift*(guide ? 1.70:0.88)-chest*(guide ? 1.1:0.38)
       let depth=z*c-x*s
       pos.append(.init(x:Double(cols)+0.5+2*magnification*(x*c+z*s),y:2*magnification*h+0.5,z:depth,
         nx:p.nx*c+p.nz*s,ny:p.ny,nz:p.nz*c-p.nx*s))

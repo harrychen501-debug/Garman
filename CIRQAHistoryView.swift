@@ -890,6 +890,9 @@ extension ReviewArchive {
     @discardableResult
     mutating func readFIT(_ directory:URL, monitorUnit:UInt32? = nil) throws -> CIRQAEnergyMinutes {
         var energy = CIRQAEnergyMinutes()
+        let omitted:[ActivityOmissions.Key]
+        do {omitted = try ActivityOmissions.read(in:directory)}
+        catch {invalidRows=true;omitted=[]}
         let start=only?.start ?? lowerBound ?? .distantPast, end=only?.end ?? now
         for file in try BandFITFile.latest(in:directory) {
             try Task.checkCancellation()
@@ -917,10 +920,115 @@ extension ReviewArchive {
             }
             for sleep in reader.sleepRecords {add(sleep)}
             for sample in reader.fitnessSamples {add(sample)}
-            for session in reader.recordedSessions {add(session)}
+            for session in reader.recordedSessions where !omitted.contains(.init(session)) {add(session)}
             for nap in reader.recordedNaps {add(nap)}
         }
         return energy
+    }
+}
+
+/// Explicit corrections belong to the local recording, never to a model number,
+/// a sport, the current day, or every watch owned by the same person.
+enum ActivityOmissions {
+    struct Key: Codable, Hashable, Sendable {
+        let start: Int64
+        let timer: Int?
+        let sport: Int?
+        init(_ session: DayReview.Activity) {
+            start=Int64(session.start.timeIntervalSince1970.rounded())
+            timer=session.timerSeconds
+            sport=session.sport
+        }
+        var date:Date { Date(timeIntervalSince1970:Double(start)) }
+    }
+    static func location(_ directory:URL) throws -> URL {
+        let folder=directory.deletingLastPathComponent()
+        guard directory.lastPathComponent=="FIT",let unit=UInt32(folder.lastPathComponent),
+              unit>0,String(unit)==folder.lastPathComponent,
+              folder.deletingLastPathComponent().lastPathComponent=="CIRQA",
+              directory.standardizedFileURL.path==directory.resolvingSymlinksInPath().standardizedFileURL.path
+        else{throw CocoaError(.fileReadInvalidFileName)}
+        let url=folder.appendingPathComponent("IgnoredActivities.json")
+        guard url.resolvingSymlinksInPath().standardizedFileURL.path==url.standardizedFileURL.path
+        else{throw CocoaError(.fileReadNoPermission)}
+        return url
+    }
+    static func read(in directory:URL) throws -> [Key] {
+        guard directory.lastPathComponent=="FIT",
+              directory.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent=="CIRQA"
+        else{return []}
+        let url=try location(directory)
+        guard FileManager.default.fileExists(atPath:url.path) else{return []}
+        let attributes=try url.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey])
+        guard attributes.isSymbolicLink != true, attributes.isRegularFile==true,
+              (attributes.fileSize ?? Int.max)<1_048_576 else{throw CocoaError(.fileReadCorruptFile)}
+        let keys=try JSONDecoder().decode([Key].self,from:Data(contentsOf:url))
+        guard keys.count<=10000,Set(keys).count==keys.count,
+              keys.allSatisfy({(631065600...4926032894).contains($0.start)}) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return keys
+    }
+    struct Request:Sendable {
+        let restore:Bool
+        let start:Date?
+        init?(_ words:String,now:Date=Date(),zone:TimeZone = .current) {
+            let phrase=words.replacingOccurrences(of:" ",with:"").replacingOccurrences(of:"：",with:":")
+            if ["恢复上次忽略的运动","恢复上次忽略的活动"].contains(phrase) {
+                restore=true;start=nil;return
+            }
+            guard let re=try? NSRegularExpression(pattern:#"^(忽略|恢复)(今天|昨天|[0-9]{4}-[0-9]{2}-[0-9]{2})([0-9]{1,2}):([0-9]{2})(?:的|那次|的那次)?(?:运动|活动)$"#),
+                  let match=re.firstMatch(in:phrase,range:NSRange(phrase.startIndex...,in:phrase)) else{return nil}
+            func part(_ n:Int)->String {(phrase as NSString).substring(with:match.range(at:n))}
+            var calendar=Calendar(identifier:.gregorian);calendar.timeZone=zone
+            let day=part(2)
+            let fmt=DateFormatter();fmt.locale=Locale(identifier:"en_US_POSIX")
+            fmt.calendar=calendar;fmt.timeZone=zone;fmt.dateFormat="yyyy-MM-dd";fmt.isLenient=false
+            guard let date=(day=="今天" || day=="昨天") ? calendar.date(byAdding:.day,value:day=="今天" ? 0:-1,to:now) : fmt.date(from:day),
+                  let hour=Int(part(3)),hour<24,let minute=Int(part(4)),minute<60,
+                  let stamp=calendar.date(bySettingHour:hour,minute:minute,second:0,of:date,matchingPolicy:.strict),
+                  calendar.isDate(date,inSameDayAs:stamp),stamp<=now else{return nil}
+            restore=part(1)=="恢复";start=stamp
+        }
+    }
+    struct Edit:Sendable {
+        let original:[Key],next:[Key],message:String
+        func commit(in directory:URL) throws {
+            guard next != original else{return}
+            guard try ActivityOmissions.read(in:directory)==original else{throw CocoaError(.fileWriteUnknown)}
+            let data=try JSONEncoder().encode(next)
+            guard next.count<=10000,data.count<1_048_576 else{throw CocoaError(.fileWriteOutOfSpace)}
+            try GarminPrivateFile.write(data,to:ActivityOmissions.location(directory))
+        }
+    }
+    static func prepare(_ request:Request,in directory:URL,now:Date=Date(),zone:TimeZone = .current) throws -> Edit {
+        let old=try read(in:directory)
+        func unchanged(_ message:String)->Edit {Edit(original:old,next:old,message:message)}
+        func matches(_ key:Key)->Bool {
+            guard let start=request.start else{return old.last==key}
+            return (0..<60).contains(key.date.timeIntervalSince(start))
+        }
+        var candidates=Set<Key>()
+        if request.restore { candidates=Set(old.filter(matches)) }
+        else if let start=request.start {
+            for file in try BandFITFile.latest(in:directory) where file.type==4 {
+                try Task.checkCancellation()
+                var reader=BandFITSummary(type:4);reader.collectReview=true
+                guard let data=try? Data(contentsOf:file.url,options:.mappedIfSafe),
+                      reader.decode(Array(data),during:start...now) else{continue}
+                for session in reader.recordedSessions where session.end<=now && matches(Key(session)) {
+                    candidates.insert(Key(session))
+                }
+            }
+        }
+        guard candidates.count==1,let key=candidates.first else{
+            return unchanged(candidates.isEmpty ? (request.restore ? "没找到要恢复的运动。":"没找到这个时间开始的运动。"):"这一分钟有多条记录，先保留原样。")
+        }
+        guard request.restore || !old.contains(key) else{return unchanged("这次运动已从统计中排除。")}
+        let fmt=DateFormatter();fmt.locale=Locale(identifier:"en_US_POSIX");fmt.timeZone=zone;fmt.dateFormat="M月d日HH:mm"
+        let detail=fmt.string(from:key.date)+"开始的运动"
+        return Edit(original:old,next:request.restore ? old.filter{$0 != key}:old+[key],
+                    message:request.restore ? "已恢复"+detail+"。":"已从统计中排除"+detail+"。原文件已保留，说“恢复上次忽略的运动”可撤销。")
     }
 }
 

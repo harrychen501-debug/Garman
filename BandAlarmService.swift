@@ -80,6 +80,53 @@ struct BandAlarm: Identifiable, Equatable, Sendable {
     try check(p.blobs(state ? 4 : 5).count <= 128)
     return p
   }
+  /// Opt-in inspection of the button controls on a paired band. Follow only
+  /// native settings links exposed in its menu. No edits, action rows, raw
+  /// labels or values for unrelated settings leave this operation.
+  static func buttonSettings(send: Send) async throws -> [String] {
+    let root:UInt32 = 36352
+    var pending = [(root, "root")], seen:Set<UInt32> = [root], flags = Set<String>()
+    let sections = ["system":"system", "button controls":"controls",
+                    "button control":"controls", "buttons":"controls",
+                    "activities":"activities", "activities & apps":"activities",
+                    "activity settings":"activities"]
+    let fields = ["hold to start activity":"hold", "hold to start":"hold",
+                  "hold to start/stop":"hold", "hold to start/stop activity":"hold",
+                  "favorite activity":"favorite", "favourite activity":"favorite",
+                  "activity shortcut":"favorite", "activity button":"activityButton",
+                  "broadcast heart rate":"broadcast"]
+    while !pending.isEmpty {
+      let (id, section) = pending.removeFirst()
+      let def:P
+      do {def = try await page(id,send)}
+      catch Failure.changed where id != root {flags.insert(section+"Unavailable");continue}
+      flags.insert(section+"Read")
+      var switches:[UInt32] = []
+      for bytes in def.blobs(5) {
+        let entry=try P(bytes)
+        let title=try label(entry).trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        if let key=fields[title] {
+          flags.insert(key)
+          if key=="hold",try entry.number(2)==3 {switches.append(try entry.requiredUInt32(1))}
+          continue
+        }
+        guard let destination=sections[title],
+              section=="root" || (section=="system" && destination=="controls") else{continue}
+        flags.insert(destination+"Listed")
+        let link=try sub(entry,9)
+        guard try link.number(1)==0,let target=try link.number(2),target>0,target<65536,
+              target != UInt64(list),seen.count<6,seen.insert(UInt32(target)).inserted else{continue}
+        pending.append((UInt32(target),destination))
+      }
+      if switches.count==1,let toggle=switches.first {
+        let state=try await page(id,send,state:true)
+        try check(try def.number(2)==state.number(2))
+        let value=try sub(row(state,4,toggle),3)
+        if let flag=try value.number(1),flag<2 {flags.insert(flag==1 ? "holdOn":"holdOff")}
+      }
+    }
+    return flags.sorted()
+  }
   private static func change(_ id: UInt32, _ row: UInt32, _ value: Data, _ send: Send) async throws
   {
     _ = try await call(5, id, n(2, UInt64(row)) + value, send)

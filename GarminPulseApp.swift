@@ -108,6 +108,9 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate
                 else if command == "reconnect" { self.model.bluetooth.reconnectSaved() }
                 else if command == "retry-protocol" { self.model.bluetooth.retryProtocol() }
                 else if command == "forget-watch" { self.model.bluetooth.forgetSavedWatch() }
+                else if command == "check-button-settings" {
+                    self.model.bluetooth.checkButtonSettings { [weak self] in self?.model.writeRuntimeState() }
+                }
                 else if command == "capture-watch-requests" { self.model.bluetooth.requestCapture.start() }
                 else if command == "stop-watch-capture" { self.model.bluetooth.requestCapture.stop() }
                 else if command == "refresh-weather" { self.model.weather.refresh() }

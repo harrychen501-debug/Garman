@@ -214,6 +214,7 @@ final class AppModel: ObservableObject {
     private var bandReadGate=BandReadGate()
     private var sleepReadGate=SleepReadGate()
     @Published private(set) var bandFileRevision=0
+    func activityOmissionsChanged() { bandFileRevision &+= 1 }
     func refreshPendingSleep(device:String,link:Date?,waiting:Bool,at date:Date) {
         guard menuPresented,!preview,!isClearingReadingHistory,!updater.isInstalling,
               !autoSync,bluetooth.bandArchiveID==device,bluetooth.connectedSince==link,

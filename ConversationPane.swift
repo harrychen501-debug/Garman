@@ -203,15 +203,49 @@ private struct QuickButton:ButtonStyle {
   @Binding var expanded:Bool
   @Binding var pinned:Bool
   var onPin:(Bool)->Void
+  var openBreath:(BreathPlan?)->Void
+  @State private var adjustingActivity=false
   @FocusState private var typing:Bool
   @State private var deleting:ConversationTurn?
   @State private var clearing=false
   @State private var copied:Int64?
   private var correctScope:Bool {chat.scope==ConversationModel.identity(model) && chat.ready}
+  private func correctActivity(_ request:ActivityOmissions.Request) {
+    guard !adjustingActivity,!model.preview,correctScope,let key=chat.scope,
+          key==model.bluetooth.reviewArchiveID,let number=UInt32(key),String(number)==key,
+          !model.isMaintainingLocalStorage,!model.isClearingReadingHistory else {
+      chat.message="请在手环记录就绪后再试。";return
+    }
+    adjustingActivity=true
+    let directory=AppPaths.root.resolvingSymlinksInPath().appendingPathComponent("CIRQA")
+      .appendingPathComponent(key).appendingPathComponent("FIT")
+    let revision=model.localHistoryGeneration
+    let input=chat.draft
+    Task { @MainActor in
+      defer {adjustingActivity=false}
+      do {
+        let edit=try await Task.detached(priority:.userInitiated) {
+          try ActivityOmissions.prepare(request,in:directory)
+        }.value
+        guard correctScope,chat.scope==key,model.bluetooth.reviewArchiveID==key,
+              !model.isMaintainingLocalStorage,!model.isClearingReadingHistory,
+              model.localHistoryGeneration==revision else{return}
+        try edit.commit(in:directory)
+        if edit.original != edit.next {model.activityOmissionsChanged()}
+        if chat.draft==input {chat.draft=""}
+        chat.message="";chat.localReply=edit.message
+      } catch {if chat.scope==key {chat.message="修改没保存，请稍后再试。"}}
+    }
+  }
   private func send(_ text:String?=nil,retry:ConversationTurn?=nil) {
+    guard !adjustingActivity else{return}
     if text==nil,retry==nil,!chat.note,!chat.busy {
       let words=ChatLanguage.command(chat.draft)
+      if let request=ActivityOmissions.Request(words) {correctActivity(request);return}
+      if let plan=BreathPlan.command(words) {chat.draft="";chat.localReply="";openBreath(plan);return}
       switch words {
+      case "呼吸训练","打开呼吸训练","开始呼吸训练","带我做呼吸训练","呼吸练习","做呼吸训练","带我做一次呼吸训练":
+        openBreath(nil)
       case "放大对话","展开对话","打开大窗口","放大聊天","全屏对话":
         expanded=true
       case "回到对话","退出搜索":

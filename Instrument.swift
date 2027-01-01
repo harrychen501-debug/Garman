@@ -244,11 +244,14 @@ struct Instrument: Sendable {
       dot(176 + margin + Int((large ? 51.0:40.0) * cos(a)), originY + (large ? 260:203) + Int((large ? 6.0:5.0) * sin(a)), 2)
     }
     let foot=wide ? Self.profileY(screen != nil):295
-    center("健康档案",columns/2-4,foot,7)
-    for i in 0...4 {
-      dot(columns/2+23+i,foot+1+i,7)
-      dot(columns/2+23+i,foot+9-i,7)
+    for (title,anchor) in (wide ? [("呼吸训练",columns/2-39),("健康档案",columns/2+39)]:[("健康档案",columns/2)]) {
+      center(title,anchor-4,foot,7)
+      for i in 0...4 {
+        dot(anchor+23+i,foot+1+i,7)
+        dot(anchor+23+i,foot+9-i,7)
+      }
     }
+    if wide {for row in 0...10 {dot(columns/2,foot+row,14)}}
     if wide,let screen {
       screenUse(screen,top:Self.screenLabelY)
     }

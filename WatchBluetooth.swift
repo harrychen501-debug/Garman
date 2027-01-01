@@ -110,6 +110,39 @@ final class WatchBluetooth: NSObject, ObservableObject {
     var onWeatherDelivery: ((Bool) -> Void)?
     private var weatherEnabled = false
 
+    private(set) var buttonSettings: [String] = []
+    private var lastButtonCheck: Date = .distantPast
+    func checkButtonSettings(completion:@escaping @MainActor ()->Void) {
+        guard !alarmBusy else{return}
+        guard supportsProfile, canReadBandFiles, !profileBusy,
+              let session, let info=session.deviceInfo else{buttonSettings=["notReady"];return}
+        let id=UUID()
+        guard Date().timeIntervalSince(lastButtonCheck)>15 else{return}
+        guard session.beginBandAlarmOperation(id,unitID:info.unitID) else{buttonSettings=["busy"];return}
+        lastButtonCheck=Date()
+        buttonSettings=["reading"]
+        alarmBusy=true
+        alarmOperationID=id
+        Task { @MainActor [weak self] in
+            defer {session.endBandAlarmOperation(id)}
+            guard let self,self.session === session,self.alarmOperationID==id else{return}
+            let result:[String]
+            do {
+                result=try await BandAlarmService.buttonSettings { packet in
+                    guard let query=try GFDIRealtimeSettingsQuery(packet),
+                          query.responseField==2 || query.responseField==4
+                    else{throw GFDIProtocolError.invalidLength}
+                    return try await session.bandAlarmQuery(packet,operation:id,unitID:info.unitID)
+                }
+            } catch {result=["unavailable"]}
+            guard self.session === session,self.alarmOperationID==id else{return}
+            self.alarmOperationID=nil
+            self.alarmBusy=false
+            self.buttonSettings = self.isConnected && session.deviceInfo?.unitID==info.unitID ? result:[]
+            completion()
+        }
+    }
+
     func readBandAlarms() {
         performBandAlarm { send in
             try await BandAlarmService.read(send: send)
@@ -139,6 +172,7 @@ final class WatchBluetooth: NSObject, ObservableObject {
     }
 
     private func clearBandAlarms() {
+        buttonSettings=[]
         alarmOperationID = nil
         bandAlarms = []
         alarmsLoaded = false

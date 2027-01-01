@@ -42,6 +42,8 @@ private enum RuntimeStateWriter {
             "developerError": developer.configurationError,
             "developerKeyStatus": developer.keyStatus,
             "protocolReady": bluetooth.protocolReady,
+            "buttonSettings": bluetooth.buttonSettings,
+            "bandSettingsBusy": bluetooth.alarmBusy,
             "connectIQReadStatus": bluetooth.watchFaceStatus,
             "connectIQOpenStatus": bluetooth.watchFaceOpenStatus,
             "connectIQDownloadStatus": connectIQ.status,

@@ -9,7 +9,7 @@ enum PulseLocalControl {
 
     static func handleCommandLine() -> Bool {
         let arguments = CommandLine.arguments
-        let controls = ["--status", "--show-menu", "--review-storage", "--sync", "--sync-recent", "--scan", "--connect", "--reconnect", "--retry-protocol", "--forget-watch", "--refresh-metrics", "--capture-watch-requests", "--stop-watch-capture", "--refresh-weather"]
+        let controls = ["--status", "--show-menu", "--review-storage", "--sync", "--sync-recent", "--scan", "--connect", "--reconnect", "--retry-protocol", "--forget-watch", "--refresh-metrics", "--capture-watch-requests", "--stop-watch-capture", "--refresh-weather", "--check-button-settings"]
         guard controls.contains(where: arguments.contains) else { return false }
         guard let data = try? Data(contentsOf: statusURL),
               var state = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -42,6 +42,7 @@ enum PulseLocalControl {
         else if arguments.contains("--reconnect") { command = "reconnect" }
         else if arguments.contains("--retry-protocol") { command = "retry-protocol" }
         else if arguments.contains("--forget-watch") { command = "forget-watch" }
+        else if arguments.contains("--check-button-settings") { command = "check-button-settings" }
         else if arguments.contains("--capture-watch-requests") { command = "capture-watch-requests" }
         else if arguments.contains("--stop-watch-capture") { command = "stop-watch-capture" }
         else if arguments.contains("--refresh-weather") { command = "refresh-weather" }
